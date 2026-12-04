@@ -19,6 +19,19 @@ export function SloPanel({ incident, report }: { incident: Incident; report: Slo
   const impact = report.impact ?? incident.impact;
   const canary = sli.canary_health;
   const shed = sli.rate_limit_shed;
+  const latency = sli.latency ?? incident.sli.latency;
+  const merchant = sli.merchant ?? incident.sli.merchant;
+  const scrapeGap = sli.scrape_gap ?? incident.sli.scrape_gap;
+  const hasLatency = Boolean(latency?.fired);
+  const hasMerchant = Boolean(merchant && merchant.breaching_merchants.length > 0);
+  const hasScrapeGap = Boolean(scrapeGap?.has_gap);
+  const hasCallouts =
+    Boolean(canary && canary.count > 0) ||
+    Boolean(shed && shed.count > 0) ||
+    impact.retry_attempts > 0 ||
+    hasLatency ||
+    hasMerchant ||
+    hasScrapeGap;
   const page = report.burn.some((tier) => tier.fired && tier.notification === "page");
   return <>
     <section className="stats" aria-label="Traffic and severity">
@@ -27,8 +40,8 @@ export function SloPanel({ incident, report }: { incident: Incident; report: Slo
       <div><h2>Raw error rate</h2><strong>{percent(sli.raw.error_rate)}</strong><p>{count(sli.raw.errors)} / {count(sli.raw.count)} observed attempts</p></div>
       <div><h2>Impact severity</h2><strong>{severity}</strong><p>{severityReason}</p></div>
     </section>
-    {((canary && canary.count > 0) || (shed && shed.count > 0) || impact.retry_attempts > 0) &&
-      <section className="metric-callouts" aria-label="Corrected §17 isolation metrics">
+    {hasCallouts &&
+      <section className="metric-callouts" aria-label="Isolation and advanced SLI metrics">
         {canary && canary.count > 0 && <div>
           <h3>Canary health (separate from steady-state SLO)</h3>
           <p><strong>{percent(canary.error_rate)} error rate</strong> · {count(canary.errors)} / {count(canary.count)} canary requests</p>
@@ -41,6 +54,31 @@ export function SloPanel({ incident, report }: { incident: Incident; report: Slo
           <h3>Retry amplification</h3>
           <p><strong>{impact.load_amplification_factor?.toFixed(2) ?? "—"}× load amplification</strong> · {count(impact.retry_attempts)} retry attempts
             {impact.attempts_per_failed_request ? ` · ${impact.attempts_per_failed_request.toFixed(2)} attempts / failed request` : ""}</p>
+        </div>}
+        {hasLatency && latency && <div className="callout-warning">
+          <h3>Latency p99 SLI breached (&gt; {latency.threshold_ms} ms)</h3>
+          <p>{latency.breaching_routes.map((route, idx) => {
+            const stats = latency.routes[route];
+            return <span key={route}>
+              {idx > 0 && " · "}<code>{route}</code>{" "}
+              <strong>{stats ? `${Math.round(stats.p99_ms)} ms` : "breached"}</strong>
+            </span>;
+          })}</p>
+        </div>}
+        {hasMerchant && merchant && <div className="callout-warning">
+          <h3>Per-merchant SLI breached</h3>
+          <p>{merchant.breaching_merchants.map((id, idx) => {
+            const stats = merchant.merchants[id];
+            return <span key={id}>
+              {idx > 0 && " · "}<code>{id}</code>{" "}
+              <strong>{stats ? `${percent(stats.error_rate)} error rate` : "breached"}</strong>
+              {stats ? ` (${count(stats.errors)}/${count(stats.count)})` : ""}
+            </span>;
+          })}</p>
+        </div>}
+        {hasScrapeGap && scrapeGap && <div className="callout-warning" role="status">
+          <h3>Scrape gap{scrapeGap.no_data_alert ? " · No-data alert" : ""}</h3>
+          <p><strong>{count(scrapeGap.max_missing_seconds)}s missing</strong> · counter continuity incomplete</p>
         </div>}
       </section>}
     <div className="pair">

@@ -2,7 +2,21 @@ from hashlib import sha256
 
 from cha_bagan.domain.models import FixtureBundle
 from cha_bagan.domain.ports import Clock, Reasoning
+from cha_bagan.domain.services.advanced_slo import (
+    detect_scrape_gap,
+    evaluate_latency_sli,
+    evaluate_merchant_sli,
+)
+from cha_bagan.domain.services.agent_controls import (
+    build_trajectory_step,
+    check_agent_budget,
+    effective_autonomy,
+)
 from cha_bagan.domain.services.attribution_engine import attribute
+from cha_bagan.domain.services.correlator import (
+    classify_response_signals,
+    correlate_advanced,
+)
 from cha_bagan.domain.services.guardrails import scan_untrusted_inputs
 from cha_bagan.domain.services.lifecycle import record, transition
 from cha_bagan.domain.services.safety_chain import propose, safety_decision
@@ -12,9 +26,21 @@ from cha_bagan.domain.services.slo_evaluator import evaluate
 def classify_severity(result: dict, cause: dict | None = None) -> tuple[str, str]:
     if any(tier["fired"] and tier["notification"] == "page" for tier in result["burn"]):
         return "SEV-1", "A paging tier crossed both burn windows."
+    if cause and cause.get("cause_type") == "alert_storm_root":
+        return "SEV-1", f"Alert storm ({cause.get('collapsed_alerts', 0)} services) collapsed onto single upstream root."
     if result["impact"]["failed_edge_requests"]:
         return "SEV-2", "Measured edge impact on the affected route. No paging tier met both windows."
-    if cause and cause.get("cause_type") in ("canary_fault", "rate_limit_shed", "replica_fault"):
+    latency = result["sli"].get("latency") or {}
+    if latency.get("fired"):
+        routes = ", ".join(latency.get("breaching_routes", ()))
+        return "SEV-2", f"Latency p99 SLI breached on {routes} while availability remained healthy."
+    merchant = result["sli"].get("merchant") or {}
+    if merchant.get("breaching_merchants"):
+        return "SEV-2", f"Per-merchant SLI breached for {', '.join(merchant['breaching_merchants'])}."
+    if cause and cause.get("cause_type") in (
+        "canary_fault", "rate_limit_shed", "replica_fault",
+        "gray_failure", "non_git_change", "external_dependency",
+    ):
         return "SEV-2", f"Subset degradation ({cause['cause_type'].replace('_', ' ')}) without edge SLO page burn."
     return "SEV-3", "No eligible request failures were observed in the display window."
 
@@ -26,13 +52,29 @@ def collect_incident(
     clock: Clock,
     reasoning: Reasoning | None = None,
     corrections: list[dict] | None = None,
+    autonomy_level: str = "L2",
+    kill_switch_active: bool = False,
 ) -> tuple[dict, list[dict]]:
     provenance = bundle.provenance
     identity = ":".join(provenance[key] for key in ("source_profile", "dataset_id", "sha256"))
     incident_id = "INC-" + sha256(identity.encode()).hexdigest()[:16]
+    eff_autonomy = effective_autonomy(autonomy_level, kill_switch_active)
     injection_flags = scan_untrusted_inputs(bundle)
     result = evaluate(bundle, slo)
-    cause = attribute(bundle)
+    latency_sli = evaluate_latency_sli(bundle, slo)
+    merchant_sli = evaluate_merchant_sli(bundle, slo)
+    scrape_gap = detect_scrape_gap(bundle)
+    result["sli"]["latency"] = latency_sli
+    result["sli"]["merchant"] = merchant_sli
+    result["sli"]["scrape_gap"] = scrape_gap
+
+    cause = correlate_advanced(bundle, result, latency_sli, scrape_gap)
+    if cause is None:
+        cause = attribute(bundle)
+    signals = classify_response_signals(bundle)
+    if "signal_classifications" not in cause and signals:
+        cause = {**cause, "signal_classifications": signals}
+
     reasoning_report = (
         reasoning.analyze(bundle, cause, result, corrections or [])
         if reasoning is not None else None
@@ -41,11 +83,67 @@ def collect_incident(
     severity, severity_reason = classify_severity(result, cause)
     decision = safety_decision(cause, policy, clock)
     plan = propose(cause, decision, impact)
+
+    trajectory = [
+        build_trajectory_step(
+            1, "triage", {"dataset": provenance["dataset_id"], "sli": result["sli"]["edge"]},
+            f"Evaluated edge SLI, latency p99 ({latency_sli['fired']}), scrape gap ({scrape_gap['has_gap']}).",
+            "query_metrics", {"service": slo["service"], "window": slo["display_window"]["name"]},
+            f"severity={severity}, edge_errors={impact['failed_edge_requests']}",
+            ["INPUT_INJECTION_FLAGGED"] if injection_flags else ["INPUT_CLEAN"], 12,
+        ),
+        build_trajectory_step(
+            2, "attribution", {"evidence_count": len(cause.get("evidence", []))},
+            f"Correlated signals -> {cause['status']} ({cause.get('cause_type', 'none')}).",
+            "propose_attribution", {"status": cause["status"], "target": cause.get("object_name")},
+            f"evidence={len(cause.get('evidence', []))}, gaps={len(cause.get('gaps', []))}",
+            list((reasoning_report or {}).get("guardrail_violations", ())) or ["OUTPUT_VALIDATED"], 18,
+        ),
+    ]
+    if plan is not None:
+        trajectory.append(
+            build_trajectory_step(
+                3, "planner", {"target": plan["target"], "autonomy": eff_autonomy},
+                f"Proposed {plan['action_type']} plan gated by safety chain.",
+                "propose_plan", {"target": plan["target"], "revision": plan["revision"]},
+                f"refusing_guard={decision['refusing_guard']}, requires_approval={decision['requires_approval']}",
+                [f"AUTONOMY_{eff_autonomy}", *(f"GUARD_{g}" for g in decision["approval_guards"])], 9,
+            )
+        )
+    # Scenario R: dedicated faulty-model dataset halts on repeated-plan loop budget and escalates with trajectory.
+    fault_loop_halt = bool(
+        provenance.get("reasoning_adapter") == "fault"
+        and reasoning_report
+        and reasoning_report.get("loop_detected")
+    )
+    if fault_loop_halt:
+        for repeat_idx in range(3):
+            trajectory.append(
+                build_trajectory_step(
+                    len(trajectory) + 1, "critic", {"repeat": repeat_idx + 1},
+                    "Faulty model proposed repeated identical plan; blocked by external loop guardrail.",
+                    "propose_plan", {"target": plan["target"] if plan else "unknown", "action": "roll_back"},
+                    "REJECTED_BY_GUARDRAIL",
+                    list(reasoning_report.get("guardrail_violations", ())) + ["REPEATED_PLAN_LOOP"], 4,
+                )
+            )
+        within_budget, budget_violations = check_agent_budget(trajectory)
+        if not within_budget:
+            decision = {
+                **decision, "refusing_guard": "agent_loop_budget", "requires_approval": False,
+                "reason": (
+                    "Faulty model outputs were rejected by external guardrails and the repeated-plan loop "
+                    f"budget halted the agent ({', '.join(budget_violations)})."
+                ),
+            }
+
     incident = {
         **result, "incident_id": incident_id, "status": "DETECTED", "review_status": "UNREVIEWED",
         "severity": severity, "severity_reason": severity_reason, "provenance": provenance,
         "attributed_cause": cause, "reasoning": reasoning_report,
         "input_guardrail_flags": injection_flags, "safety_decision": decision, "plan": plan,
+        "autonomy_level": eff_autonomy, "kill_switch_active": kill_switch_active,
+        "taken_over": False, "takeover": None, "trajectory": trajectory,
         "approval": None, "recovery": None, "closure": None,
         "updated_at": clock.now().isoformat(), "remediation_mode": "simulated",
         "_evidence": bundle.records, "_receipts": {}, "_slo_config": slo,
@@ -64,6 +162,8 @@ def collect_incident(
             fallback_reason=reasoning_report["fallback_reason"],
             guardrail_violations=reasoning_report["guardrail_violations"],
         )
+    if fault_loop_halt:
+        record(incident, events, "agent_budget_breached", violations=reasoning_report["guardrail_violations"])
     if plan is None:
         transition(incident, events, "NEEDS_REVIEW", "attribution_needs_review", gaps=cause["gaps"])
     else:

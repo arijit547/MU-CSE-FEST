@@ -1,9 +1,25 @@
 import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { request } from "./api";
-import { Attribution, type AttributionReviewPayload, History, Plan } from "./components/IncidentDetail";
+import { percent, request } from "./api";
+import {
+  Attribution,
+  type AttributionReviewPayload,
+  History,
+  PirViewer,
+  Plan,
+  Trajectory,
+} from "./components/IncidentDetail";
 import { SloPanel } from "./components/SloPanel";
-import type { Dataset, Event, Incident, Receipt, Slo } from "./types";
+import type {
+  AutonomyLevel,
+  CalibrationMetrics,
+  ControlState,
+  Dataset,
+  Event,
+  Incident,
+  Receipt,
+  Slo,
+} from "./types";
 import "./style.css";
 
 const incidentPath = (id: string) => `/incidents/${encodeURIComponent(id)}`;
@@ -18,16 +34,32 @@ function App() {
   const [selection, setSelection] = useState("A");
   const [incident, setIncident] = useState<Incident | null>(null);
   const [events, setEvents] = useState<Event[]>([]);
+  const [control, setControl] = useState<ControlState | null>(null);
+  const [calibration, setCalibration] = useState<CalibrationMetrics | null>(null);
   const [objective, setObjective] = useState("99.9");
   const [recomputed, setRecomputed] = useState<Slo | null>(null);
   const [actor, setActor] = useState("");
+  const [editingPlan, setEditingPlan] = useState(false);
+  const [stepDraft, setStepDraft] = useState("");
+  const [planRationale, setPlanRationale] = useState("");
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
+  async function refreshMeta() {
+    const [ctrl, cal] = await Promise.all([
+      request<ControlState>("/control"),
+      request<CalibrationMetrics>("/calibration"),
+    ]);
+    setControl(ctrl);
+    setCalibration(cal);
+  }
+
   async function refresh(id: string) {
     const [detail, history] = await Promise.all([
-      request<Incident>(incidentPath(id)), request<Event[]>(`/history/${encodeURIComponent(id)}`),
+      request<Incident>(incidentPath(id)),
+      request<Event[]>(`/history/${encodeURIComponent(id)}`),
+      refreshMeta(),
     ]);
     setIncident(detail);
     setEvents(history);
@@ -37,7 +69,10 @@ function App() {
   useEffect(() => {
     async function load() {
       try {
-        const catalog = await request<Dataset[]>("/scenarios");
+        const [catalog] = await Promise.all([
+          request<Dataset[]>("/scenarios"),
+          refreshMeta(),
+        ]);
         setDatasets(catalog);
         if (catalog.length) setSelection(catalog[0].id);
         const requested = new URLSearchParams(window.location.search).get("incident");
@@ -71,6 +106,7 @@ function App() {
       const opened = await request<Incident>(`/scenarios/${encodeURIComponent(selection)}/run`, { source: "synthetic" });
       await refresh(opened.incident_id);
       setRecomputed(null);
+      setEditingPlan(false);
       setObjective((opened.sli.objective * 100).toString());
       showIncident(opened.incident_id);
       setNotice(`${opened.provenance.label} replay loaded · ${opened.incident_id}`);
@@ -83,6 +119,72 @@ function App() {
       const id = incident.incident_id;
       await request(`${incidentPath(id)}/${command}`, { actor, ...args });
       await refresh(id);
+    });
+  }
+
+  function updateAutonomy(level: AutonomyLevel) {
+    return interact(async () => {
+      const updated = await request<ControlState>("/control/autonomy", {
+        level,
+        actor: actor.trim() || "console-operator",
+        rationale: `Updated configured autonomy to ${level} from console`,
+      });
+      setControl(updated);
+      if (incident) await refresh(incident.incident_id);
+      else await refreshMeta();
+      setNotice(`Autonomy set to ${updated.configured_autonomy} (effective ${updated.effective_autonomy})`);
+    });
+  }
+
+  function toggleKillSwitch(active: boolean) {
+    return interact(async () => {
+      const updated = await request<ControlState>("/control/kill-switch", {
+        active,
+        actor: actor.trim() || "console-operator",
+        rationale: active
+          ? "Activated kill switch from operator console"
+          : "Deactivated kill switch from operator console",
+      });
+      setControl(updated);
+      if (incident) await refresh(incident.incident_id);
+      else await refreshMeta();
+      setNotice(active
+        ? "Kill switch ON · effective autonomy forced to L0"
+        : `Kill switch OFF · effective autonomy ${updated.effective_autonomy}`);
+    });
+  }
+
+  function savePlanEdit() {
+    if (!incident?.plan) return;
+    const id = incident.incident_id;
+    const updatedSteps = incident.plan.steps.length
+      ? incident.plan.steps.map((step, idx) => (idx === 0 ? { ...step, description: stepDraft.trim() } : step))
+      : [{ level: "roll back", description: stepDraft.trim() }];
+    return interact(async () => {
+      await request(`${incidentPath(id)}/plan`, {
+        actor: actor.trim() || "operator",
+        role: "operator",
+        rationale: planRationale.trim(),
+        step_updates: updatedSteps,
+      });
+      await refresh(id);
+      setEditingPlan(false);
+      setPlanRationale("");
+      setNotice("Plan updated and recorded as an operator correction.");
+    });
+  }
+
+  function takeOverIncident() {
+    if (!incident) return;
+    const id = incident.incident_id;
+    return interact(async () => {
+      await request(`${incidentPath(id)}/takeover`, {
+        actor: actor.trim() || "incident-commander",
+        role: "incident-commander",
+        rationale: "Operator assumed manual L0 control from console",
+      });
+      await refresh(id);
+      setNotice(`Manual L0 takeover recorded for ${id}`);
     });
   }
 
@@ -111,9 +213,47 @@ function App() {
   }
 
   const applied = events.some((event) => event.event_type === "action_applied");
+  const canEditPlan = Boolean(
+    incident?.plan && !["EXECUTING", "VERIFYING", "RESOLVED"].includes(incident.status),
+  );
+  const canTakeOver = Boolean(incident && incident.status !== "RESOLVED" && !incident.taken_over);
+  const reviewedCount = calibration ? calibration.confirmed_count + calibration.corrected_count : 0;
+
   return <>
     <header className="masthead"><div className="shell identity">
-      <span className="brand">Cha-Bagan Ops AI</span><span className="label source">Synthetic Dev</span>
+      <span className="brand">Cha-Bagan Ops AI</span>
+      <div className="control-bar" aria-label="Autonomy and calibration controls">
+        {control && <>
+          <label>
+            <span>Autonomy</span>
+            <select
+              aria-label="Autonomy level"
+              value={control.configured_autonomy}
+              disabled={busy}
+              onChange={(event) => void updateAutonomy(event.target.value as AutonomyLevel)}
+            >
+              <option value="L0">L0</option>
+              <option value="L1">L1</option>
+              <option value="L2">L2</option>
+              <option value="L3">L3</option>
+            </select>
+          </label>
+          <button
+            type="button"
+            className={control.kill_switch_active ? "kill-active" : "kill-off"}
+            disabled={busy}
+            onClick={() => void toggleKillSwitch(!control.kill_switch_active)}
+          >
+            {control.kill_switch_active ? "Kill Switch ON (L0)" : "Kill Switch OFF"}
+          </button>
+        </>}
+        {calibration && <span className="label source" title="R14 attribution calibration metrics">
+          Calibration · {reviewedCount} reviewed ·{" "}
+          {calibration.attribution_precision === null ? "n/a" : percent(calibration.attribution_precision, 0)} precision ·{" "}
+          {calibration.corrections_stored} corrections
+        </span>}
+        <span className="label source">Synthetic Dev</span>
+      </div>
     </div></header>
     <main className="shell">
       <div className="hero">
@@ -136,6 +276,8 @@ function App() {
           <div className="chips">
             <span className="label state">{incident.status.replaceAll("_", " ")}</span>
             <span className="label">{incident.review_status}</span>
+            {incident.autonomy_level && <span className="label">Autonomy {incident.autonomy_level}</span>}
+            {incident.taken_over && <span className="label warning">Taken over (L0)</span>}
           </div>
         </div>
         <SloPanel incident={incident} report={recomputed ?? incident} />
@@ -160,7 +302,7 @@ function App() {
             <h2>Operator decision</h2>
             <Plan incident={incident} />
             <div className="controls">
-              {((incident.status === "AWAITING_APPROVAL" && !incident.approval) || incident.status === "VERIFYING") &&
+              {incident.status !== "RESOLVED" &&
                 <label>Demo operator name<input value={actor} onChange={(event) => setActor(event.target.value)} maxLength={128} /></label>}
               <div className="buttons">
                 {incident.status === "AWAITING_APPROVAL" && !incident.approval && <>
@@ -174,10 +316,33 @@ function App() {
                   <button disabled={busy || !actor.trim()} onClick={() => void operatorCommand("verification")}>Verify observed recovery</button>}
                 {incident.status === "VERIFYING" && incident.recovery?.verified &&
                   <button disabled={busy || !actor.trim()} onClick={() => void operatorCommand("closure")}>Close incident</button>}
+                {canEditPlan && <button type="button" className="secondary" disabled={busy} onClick={() => {
+                  setStepDraft(incident.plan?.steps[0]?.description ?? "");
+                  setPlanRationale("");
+                  setEditingPlan((open) => !open);
+                }}>{editingPlan ? "Close plan editor" : "Edit plan"}</button>}
+                {canTakeOver && <button type="button" className="secondary" disabled={busy}
+                  onClick={() => void takeOverIncident()}>Take over (L0)</button>}
               </div>
+              {editingPlan && canEditPlan && incident.plan && <div className="plan-edit">
+                <label>Primary step description ({incident.plan.steps[0]?.level ?? "step 1"})
+                  <input value={stepDraft} onChange={(event) => setStepDraft(event.target.value)} maxLength={240} />
+                </label>
+                <label>Edit rationale
+                  <input value={planRationale} onChange={(event) => setPlanRationale(event.target.value)}
+                    placeholder="Reason for adjusting remediation step" maxLength={128} />
+                </label>
+                <div className="buttons">
+                  <button type="button" disabled={busy || !stepDraft.trim() || !planRationale.trim()}
+                    onClick={() => void savePlanEdit()}>Save plan edit</button>
+                  <button type="button" className="secondary" onClick={() => setEditingPlan(false)}>Cancel</button>
+                </div>
+              </div>}
             </div>
           </section>
         </div>
+        <Trajectory steps={incident.trajectory ?? []} />
+        <PirViewer key={incident.incident_id} incidentId={incident.incident_id} />
         <History events={events} />
       </>}
     </main>

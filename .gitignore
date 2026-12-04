@@ -11,6 +11,7 @@ __pycache__/
 web/node_modules/
 web/dist/
 fixtures/*.compact.json
+fixtures/advanced/
 fixtures/variants/
 fixtures/agentic/
 dev-data/synthetic/*.compact.json

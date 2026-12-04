@@ -64,7 +64,15 @@ def build_service(
     store = SQLiteAuditStore(database)
     fixtures = FixtureCatalog(data)
     reasoning = _build_reasoning(reasoning_mode, data)
-    return IncidentService(fixtures, store, SimulatedCluster(), FixedClock, config, reasoning=reasoning), store, fixtures
+    fault_reasoning = FaultReasoningAdapter(data / "agentic" / "llm-faults.json", fallback=RulesReasoningAdapter())
+    return (
+        IncidentService(
+            fixtures, store, SimulatedCluster(), FixedClock, config,
+            reasoning=reasoning, fault_reasoning=fault_reasoning,
+        ),
+        store,
+        fixtures,
+    )
 
 
 def build_app(

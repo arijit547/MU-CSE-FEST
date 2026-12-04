@@ -488,6 +488,11 @@ def seed_datasets(path: Path, seed: int = SEED) -> dict:
             entry["recovery_dataset"] = recovery_links[case]
         manifest["variants"].append(entry)
 
+    from cha_bagan.adapters.driven.telemetry.advanced_seed import seed_advanced_datasets
+    adv_scenarios, adv_variants = seed_advanced_datasets(path, seed)
+    manifest["scenarios"].extend(adv_scenarios)
+    manifest["variants"].extend(adv_variants)
+
     (path / "index.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     agentic_dir = path / "agentic"
     agentic_dir.mkdir(parents=True, exist_ok=True)

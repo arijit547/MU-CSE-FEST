@@ -10,11 +10,11 @@ Built on **Hexagonal Architecture** (§19) with a pure-stdlib domain core, confi
 
 | Capability | Current Status |
 |---|---|
-| **Synthetic Scenarios A–H** (§17-corrected math, exclusions, canary isolation, rate-limiter shedding, retry amplification, replica-local fault, human/GitOps refusal, failed recovery) | **Implemented & verified** (`tests/test_scenario_a.py`, `tests/test_operator_flow.py`, `tests/test_scenarios_b_to_h.py`) |
-| **In-app AI (`Reasoning` port)** — typed proposal, evidence IDs, operator explanation, input/output/loop guardrails, operator confirm/correct attribution, `FaultReasoningAdapter` | **Implemented & verified** with deterministic, stubbed-LLM, and fault adapters (`tests/test_reasoning_and_guardrails.py`) |
+| **Synthetic Scenarios A–R (All 18)** | **Implemented & verified** — Baseline A–H (§17-corrected, Appendix A.1–A.3 exact) + Advanced/Agentic I–R (`R8` latency/merchant/scrape-gap, `R10` 4-source mechanism ranking & alert-storm collapse, `R12` verification hold & metastable storm, `R14` calibration & PIR, `R15` L0–L3 autonomy / kill switch / plan edit / takeover / timeout / trajectory, `R16` guardrails) |
+| **In-app AI (`Reasoning` port)** — typed proposal, evidence IDs, operator explanation, input/output/tool/budget/loop guardrails, operator confirm/correct attribution, `FaultReasoningAdapter` | **Implemented & verified** with deterministic, stubbed-LLM, live `gpt-5.6-terra`, and fault adapters (`tests/test_reasoning_and_guardrails.py`, `tests/test_agent_controls_and_calibration.py`, `tests/test_scenarios_i_to_r.py`) |
 | **Live external/local LLM connectivity check** | **Verified (`openai_compat:gpt-5.6-terra`)** — live replays on Synthetic Scenarios A (8 verified evidence IDs) & E (6 verified evidence IDs) returned `mode: "llm"`, `live_model_verified: true`, `guardrail_violations: []`; unit tests remain isolated to `rules`/`fault`/stubbed transport via `tests/conftest.py` |
-| **Synthetic fixtures** | **Self-generated (`fixtures/`, seed `20261203`)** — organizers confirmed teams generate synthetic fixtures; matches Appendix A.1 (`fixtures/`), Appendix A.2 column order (`timestamp, route, service, outcome, attempt_number, is_canary, mesh_rejected, latency_ms`), and Appendix A.3 exact record counts with §17 corrected semantics |
-| **R7–R10, R11–R12, R13–R17 live cluster & Scenarios I–P** | **Sequenced in parallel lanes** in [TRACEABILITY.md](docs/planning/TRACEABILITY.md) |
+| **Synthetic fixtures** | **Self-generated (`fixtures/`, seed `20261203`)** — 8 named baseline A–H files in `fixtures/`, 8 advanced I–P in `fixtures/advanced/`, Q & R + `llm-faults.json` in `fixtures/agentic/`, recovery/regression variants in `fixtures/variants/` |
+| **Live infrastructure lanes (`R7/R9` OTel+backends, `R11` local Git PR Saga, `R13` self-observability alerts, `R17` HAProxy+worker failover, `§19` ADRs/C4/chaos)** | **Sequenced next** in [TRACEABILITY.md](docs/planning/TRACEABILITY.md) |
 
 ---
 

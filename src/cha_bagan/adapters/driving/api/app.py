@@ -45,6 +45,43 @@ class ObjectiveRequest(BaseModel):
     objective: float = Field(gt=0, lt=1)
 
 
+class PlanStepUpdate(BaseModel):
+    level: Name
+    description: Name
+
+
+class PlanDiffUpdate(BaseModel):
+    path: Name
+    expected: int | float | str | bool
+    restore: int | float | str | bool
+
+
+class PlanEditRequest(OperatorRequest):
+    role: Name = "operator"
+    rationale: Name
+    step_updates: list[PlanStepUpdate] | None = None
+    diff_updates: list[PlanDiffUpdate] | None = None
+
+
+class TakeoverRequest(OperatorRequest):
+    role: Name = "incident-commander"
+    rationale: Name
+
+
+class TimeoutCheckRequest(BaseModel):
+    now_iso: str | None = None
+
+
+class AutonomyRequest(OperatorRequest):
+    level: Literal["L0", "L1", "L2", "L3"]
+    rationale: Name
+
+
+class KillSwitchRequest(OperatorRequest):
+    active: bool
+    rationale: Name
+
+
 def build_http(commands: IncidentCommand, web_dir: Path) -> FastAPI:
     app = FastAPI(title="Cha-Bagan Ops AI", version="0.1.0")
     if (web_dir / "assets").is_dir():
@@ -136,5 +173,43 @@ def build_http(commands: IncidentCommand, web_dir: Path) -> FastAPI:
     @app.post("/incidents/{incident_id}/slo/recompute")
     def recompute(incident_id: str, body: ObjectiveRequest):
         return commands.recompute_slo(incident_id, body.objective)
+
+    @app.post("/incidents/{incident_id}/plan")
+    def edit_plan(incident_id: str, body: PlanEditRequest):
+        steps = [s.model_dump() for s in body.step_updates] if body.step_updates is not None else None
+        diffs = [d.model_dump() for d in body.diff_updates] if body.diff_updates is not None else None
+        return commands.edit_plan(incident_id, body.actor, body.role, body.rationale, steps, diffs)
+
+    @app.post("/incidents/{incident_id}/takeover")
+    def takeover(incident_id: str, body: TakeoverRequest):
+        return commands.takeover(incident_id, body.actor, body.role, body.rationale)
+
+    @app.post("/incidents/{incident_id}/timeout")
+    def timeout_check(incident_id: str, body: TimeoutCheckRequest):
+        return commands.check_timeout(incident_id, body.now_iso)
+
+    @app.get("/incidents/{incident_id}/trajectory")
+    def trajectory(incident_id: str):
+        return commands.trajectory(incident_id)
+
+    @app.get("/incidents/{incident_id}/pir")
+    def pir(incident_id: str):
+        return commands.pir(incident_id)
+
+    @app.get("/calibration")
+    def calibration():
+        return commands.calibration()
+
+    @app.get("/control")
+    def control_state():
+        return commands.get_control_state()
+
+    @app.post("/control/autonomy")
+    def set_autonomy(body: AutonomyRequest):
+        return commands.set_autonomy(body.level, body.actor, body.rationale)
+
+    @app.post("/control/kill-switch")
+    def set_kill_switch(body: KillSwitchRequest):
+        return commands.set_kill_switch(body.active, body.actor, body.rationale)
 
     return app

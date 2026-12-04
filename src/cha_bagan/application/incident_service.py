@@ -10,6 +10,16 @@ from cha_bagan.domain.ports import (
     Reasoning,
     Remediation,
 )
+from cha_bagan.domain.services.advanced_slo import evaluate_verification_hold
+from cha_bagan.domain.services.agent_controls import (
+    apply_plan_edit,
+    build_takeover_record,
+    can_auto_execute,
+    check_approval_timeout,
+    compute_calibration_metrics,
+    effective_autonomy,
+    generate_post_incident_review,
+)
 from cha_bagan.domain.services.lifecycle import (
     CommandError,
     NotFoundError,
@@ -25,11 +35,40 @@ def _public(incident: dict) -> dict:
 
 class IncidentService:
     def __init__(self, fixtures: FixtureSource, store: AuditStore, cluster: Remediation,
-                 clock_for: Callable[[datetime], Clock], config: dict, reasoning: Reasoning | None = None):
+                 clock_for: Callable[[datetime], Clock], config: dict, reasoning: Reasoning | None = None,
+                 fault_reasoning: Reasoning | None = None):
         self.fixtures, self.store, self.cluster = fixtures, store, cluster
         self.clock_for = clock_for
         self.config = config
         self.reasoning = reasoning
+        self.fault_reasoning = fault_reasoning
+
+    def get_control_state(self) -> dict:
+        controls = self.store.get_controls()
+        configured = controls.get("autonomy_level", "L2")
+        kill_switch = controls.get("kill_switch", "false") == "true"
+        return {
+            "configured_autonomy": configured,
+            "kill_switch_active": kill_switch,
+            "effective_autonomy": effective_autonomy(configured, kill_switch),
+        }
+
+    def set_autonomy(self, level: str, actor: str, rationale: str) -> dict:
+        try:
+            effective_autonomy(level, False)
+        except ValueError as err:
+            raise CommandError("INVALID_AUTONOMY_LEVEL", str(err), 422) from err
+        self.store.set_controls({
+            "autonomy_level": level, "autonomy_updated_by": actor, "autonomy_rationale": rationale,
+        })
+        return {**self.get_control_state(), "actor": actor, "rationale": rationale}
+
+    def set_kill_switch(self, active: bool, actor: str, rationale: str) -> dict:
+        self.store.set_controls({
+            "kill_switch": "true" if active else "false",
+            "kill_switch_updated_by": actor, "kill_switch_rationale": rationale,
+        })
+        return {**self.get_control_state(), "actor": actor, "rationale": rationale}
 
     def scenarios(self) -> list[dict]:
         return self.fixtures.list_scenarios()
@@ -41,9 +80,16 @@ class IncidentService:
         if bundle.provenance["source_profile"] != "synthetic":
             raise CommandError("SOURCE_UNSUPPORTED", "This replay accepts the synthetic source profile.")
         corrections = self.store.list_corrections()
+        control = self.get_control_state()
+        active_reasoning = (
+            self.fault_reasoning
+            if bundle.provenance.get("reasoning_adapter") == "fault" and self.fault_reasoning is not None
+            else self.reasoning
+        )
         incident, events = collect_incident(
             bundle, self.config["slo"], self.config["policies"],
-            self.clock_for(bundle.end), reasoning=self.reasoning, corrections=corrections,
+            self.clock_for(bundle.end), reasoning=active_reasoning, corrections=corrections,
+            autonomy_level=control["configured_autonomy"], kill_switch_active=control["kill_switch_active"],
         )
         return _public(self.store.create(incident, events))
 
@@ -124,6 +170,91 @@ class IncidentService:
             self.store.save_correction(saved_correction)
         return result
 
+    def trajectory(self, incident_id: str) -> list[dict]:
+        return list(self.store.get(incident_id).get("trajectory", ()))
+
+    def pir(self, incident_id: str) -> dict:
+        incident = self.store.get(incident_id)
+        events = self.store.history(incident_id)
+        return generate_post_incident_review(_public(incident), events)
+
+    def calibration(self) -> dict:
+        incidents = self.store.list()
+        corrections = self.store.list_corrections()
+        return compute_calibration_metrics(incidents, corrections)
+
+    def edit_plan(self, incident_id: str, actor: str, role: str, rationale: str,
+                  step_updates: list[dict] | None = None, diff_updates: list[dict] | None = None) -> dict:
+        saved_correction: dict | None = None
+
+        def apply(incident: dict, events: list[dict]) -> dict:
+            nonlocal saved_correction
+            if incident["plan"] is None or incident["status"] in ("EXECUTING", "VERIFYING", "RESOLVED"):
+                raise CommandError("INVALID_STATE_TRANSITION", "Plan can only be edited before execution.")
+            if incident["approval"] is not None:
+                raise CommandError("INVALID_STATE_TRANSITION", "Approved plans cannot be edited after approval.")
+            if diff_updates is not None:
+                existing_diff = incident["plan"].get("diff") or []
+                target_fields = (incident.get("_target") or {}).get("fields") or {}
+                if existing_diff and not diff_updates:
+                    raise CommandError("INVALID_PLAN_EDIT", "Cannot clear required restoration diff fields.", 422)
+                for item in diff_updates:
+                    if item.get("path") not in target_fields:
+                        raise CommandError(
+                            "INVALID_PLAN_EDIT", f"Unknown target diff field: {item.get('path')}.", 422,
+                        )
+            try:
+                updated_plan, correction = apply_plan_edit(
+                    incident["plan"], actor, role, rationale,
+                    step_updates=step_updates, diff_updates=diff_updates, edited_at=incident["updated_at"],
+                )
+            except (TypeError, ValueError) as err:
+                raise CommandError("INVALID_PLAN_EDIT", str(err), 422) from err
+            incident["plan"] = updated_plan
+            saved_correction = {"incident_id": incident_id, "kind": "plan_edit", **correction}
+            record(incident, events, "plan_edited", actor, role=role, rationale=rationale)
+            return _public(incident)
+
+        result = self.store.mutate(incident_id, apply)
+        if saved_correction is not None:
+            self.store.save_correction(saved_correction)
+        return result
+
+    def takeover(self, incident_id: str, actor: str, role: str, rationale: str) -> dict:
+        def apply(incident: dict, events: list[dict]) -> dict:
+            if incident["status"] == "RESOLVED":
+                raise CommandError("INVALID_STATE_TRANSITION", "Resolved incidents cannot be taken over.")
+            rec = build_takeover_record(incident_id, actor, role, rationale, incident["updated_at"])
+            incident["taken_over"] = True
+            incident["takeover"] = rec
+            incident["autonomy_level"] = "L0"
+            record(incident, events, "operator_takeover", actor, role=role, rationale=rationale)
+            return _public(incident)
+        return self.store.mutate(incident_id, apply)
+
+    def check_timeout(self, incident_id: str, now_iso: str | None = None) -> dict:
+        parsed_now: datetime | None = None
+        if now_iso is not None:
+            try:
+                parsed_now = datetime.fromisoformat(now_iso)
+            except ValueError as err:
+                raise CommandError("INVALID_TIMESTAMP", "now_iso must be a valid ISO-8601 timestamp.", 422) from err
+            if parsed_now.tzinfo is None:
+                raise CommandError("INVALID_TIMESTAMP", "now_iso must include a timezone offset.", 422)
+
+        def apply(incident: dict, events: list[dict]) -> dict:
+            if incident["status"] != "AWAITING_APPROVAL":
+                return {"timed_out": False, "status": incident["status"], "auto_approved": False}
+            requested_at = datetime.fromisoformat(incident["updated_at"])
+            now = parsed_now if parsed_now is not None else requested_at
+            timeout_s = int(self.config["policies"].get("approval_timeout_seconds", 900))
+            verdict = check_approval_timeout(requested_at, now, timeout_seconds=timeout_s)
+            if verdict["timed_out"]:
+                incident["updated_at"] = now.isoformat()
+                transition(incident, events, "ESCALATED", "approval_timed_out", reason=verdict["reason"])
+            return {**verdict, "status": incident["status"]}
+        return self.store.mutate(incident_id, apply)
+
     def approve(self, incident_id: str, actor: str, decision: str) -> dict:
         if decision not in ("approve", "reject"):
             raise CommandError("INVALID_DECISION", f"Unsupported approval decision: {decision}.", 422)
@@ -181,8 +312,21 @@ class IncidentService:
                 record(incident, events, "action_refused", reason=msg)
                 return {"error": "INVALID_STATE_TRANSITION", "message": msg}
 
+            control = self.get_control_state()
+            if control["kill_switch_active"]:
+                msg = "Kill switch is active (autonomy forced to L0); automated execution is halted."
+                record(incident, events, "action_refused", guard="kill_switch", reason=msg)
+                return {"error": "KILL_SWITCH_ACTIVE", "guard": "kill_switch", "message": msg}
+            if incident.get("taken_over"):
+                msg = "An operator has taken over this incident (autonomy forced to L0)."
+                record(incident, events, "action_refused", guard="operator_takeover", reason=msg)
+                return {"error": "OPERATOR_TAKEOVER_ACTIVE", "guard": "operator_takeover", "message": msg}
+
             approval = incident["approval"]
-            if not approval or approval["decision"] != "approve":
+            auto_ok, _auto_reason = can_auto_execute(
+                control["configured_autonomy"], control["kill_switch_active"], plan, decision,
+            )
+            if (not approval or approval["decision"] != "approve") and not auto_ok:
                 record(incident, events, "action_refused", guard=None, reason=decision["reason"])
                 return {"error": "APPROVAL_REQUIRED", "guard": None, "message": decision["reason"]}
 
@@ -191,7 +335,7 @@ class IncidentService:
                 record(incident, events, "action_refused", reason=msg)
                 return {"error": "TARGET_DRIFT", "message": msg}
 
-            actor = approval["actor"]
+            actor = approval["actor"] if approval and approval["decision"] == "approve" else "agent-L3"
             receipt_id = "ACT-" + sha256(f"{incident_id}:{key}".encode()).hexdigest()[:16]
             transition(incident, events, "EXECUTING", "action_started", actor=actor, receipt_id=receipt_id)
             try:
@@ -237,29 +381,13 @@ class IncidentService:
 
             action_at = datetime.fromisoformat(incident["updated_at"])
             sli = result["sli"]
-            readback = incident["_target"]["fields"]
-            cause_removed = all(readback.get(field["path"]) == field["restore"] for field in incident["plan"]["diff"])
-            post_action = bundle.provenance["source_profile"] == "synthetic" and bundle.start >= action_at
-            observed = sli["edge"]["availability"]
-            affected_routes = incident["impact"]["routes"]
-            observed_routes = result["impact"]["eligible_routes"]
-            recovery_failures = result["impact"]["routes"]
-            same_scope = bool(affected_routes) and all(route in observed_routes for route in affected_routes)
-            routes_healthy = same_scope and all(
-                observed_routes[route] > 0
-                and (observed_routes[route] - recovery_failures.get(route, 0)) / observed_routes[route] >= sli["objective"]
-                for route in affected_routes
-            )
-            symptom_resolved = (post_action and routes_healthy and sli["coverage_status"] == "AVAILABLE"
-                                and observed is not None and observed >= sli["objective"])
-            verified = cause_removed and symptom_resolved
+            hold_seconds = int(self.config["policies"].get("verification_hold_seconds", 60))
+            verdict = evaluate_verification_hold(incident, bundle, result, action_at, hold_seconds=hold_seconds)
+            verified = verdict["verified"]
             incident["updated_at"] = max(action_at, self.clock_for(bundle.end).now()).isoformat()
             incident["recovery"] = {
-                "verified": verified, "cause_removed": cause_removed, "symptom_resolved": symptom_resolved,
-                "post_action_observations": post_action, "availability": observed, "objective": sli["objective"],
-                "affected_routes_observed": same_scope,
-                "observed_requests": sli["edge"]["count"], "window_start": sli["window_start"],
-                "window_end": sli["window_end"], "dataset": bundle.provenance,
+                **verdict,
+                "window_start": sli["window_start"], "window_end": sli["window_end"], "dataset": bundle.provenance,
             }
             if verified:
                 record(incident, events, "recovery_verified", actor, **incident["recovery"])

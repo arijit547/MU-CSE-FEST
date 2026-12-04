@@ -29,6 +29,10 @@ class SQLiteAuditStore:
                     incident_id TEXT NOT NULL,
                     payload TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS control_state (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
             """)
 
     @contextmanager
@@ -55,13 +59,13 @@ class SQLiteAuditStore:
 
     def _append(self, connection: sqlite3.Connection, incident_id: str, events: list[dict]) -> None:
         connection.executemany("INSERT INTO incident_events (incident_id, payload) VALUES (?, ?)",
-                               [(incident_id, json.dumps(event)) for event in events])
+                               [(incident_id, json.dumps(event, allow_nan=False)) for event in events])
 
     def create(self, incident: dict, events: list[dict]) -> dict:
         incident_id = incident["incident_id"]
         with self.connection(write=True) as connection:
             change = connection.execute("INSERT OR IGNORE INTO incidents_view VALUES (?, ?)",
-                                        (incident_id, json.dumps(incident)))
+                                        (incident_id, json.dumps(incident, allow_nan=False)))
             if change.rowcount:
                 self._append(connection, incident_id, events)
                 return incident
@@ -74,7 +78,7 @@ class SQLiteAuditStore:
             events: list[dict] = []
             result = update(incident, events)
             connection.execute("UPDATE incidents_view SET snapshot = ? WHERE id = ?",
-                               (json.dumps(incident), incident_id))
+                               (json.dumps(incident, allow_nan=False), incident_id))
             self._append(connection, incident_id, events)
             return result
 
@@ -98,13 +102,33 @@ class SQLiteAuditStore:
         with self.connection(write=True) as connection:
             connection.execute(
                 "INSERT INTO operator_corrections (incident_id, payload) VALUES (?, ?)",
-                (correction["incident_id"], json.dumps(correction)),
+                (correction["incident_id"], json.dumps(correction, allow_nan=False)),
             )
 
     def list_corrections(self) -> list[dict]:
         with self.connection() as connection:
             rows = connection.execute("SELECT payload FROM operator_corrections ORDER BY id DESC")
             return [json.loads(row[0]) for row in rows]
+
+    def get_control(self, key: str, default: str | None = None) -> str | None:
+        with self.connection() as connection:
+            row = connection.execute("SELECT value FROM control_state WHERE key = ?", (key,)).fetchone()
+            return row[0] if row is not None else default
+
+    def set_control(self, key: str, value: str) -> None:
+        self.set_controls({key: value})
+
+    def get_controls(self) -> dict[str, str]:
+        with self.connection() as connection:
+            rows = connection.execute("SELECT key, value FROM control_state")
+            return {k: v for k, v in rows}
+
+    def set_controls(self, values: dict[str, str]) -> None:
+        with self.connection(write=True) as connection:
+            connection.executemany(
+                "INSERT INTO control_state (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                list(values.items()),
+            )
 
     def ping(self) -> bool:
         try:
@@ -123,3 +147,4 @@ class SQLiteAuditStore:
         with self.connection(write=True) as connection:
             connection.execute("DELETE FROM incidents_view")
             connection.execute("DELETE FROM operator_corrections")
+            connection.execute("DELETE FROM control_state")

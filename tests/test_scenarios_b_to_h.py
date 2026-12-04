@@ -227,7 +227,11 @@ def test_baseline_directory_contains_exact_eight_named_scenarios_a_to_h(bh_data,
         "scenario-H-remediation-failed.compact.json",
     ]
     listed = client.get("/scenarios").json()
-    assert [item["id"] for item in listed] == ["A", "B", "C", "D", "E", "F", "G", "H"]
+    assert [item["id"] for item in listed[:8]] == ["A", "B", "C", "D", "E", "F", "G", "H"]
+    assert [item["id"] for item in listed] == [
+        "A", "B", "C", "D", "E", "F", "G", "H",
+        "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R",
+    ]
 
     expected_columns = [
         "timestamp", "route", "service", "outcome",
@@ -247,11 +251,12 @@ def test_baseline_directory_contains_exact_eight_named_scenarios_a_to_h(bh_data,
     for entry in manifest["scenarios"]:
         raw = json.loads((bh_data / entry["file"]).read_text(encoding="utf-8"))
         assert raw["request_observations"]["columns"] == expected_columns
-        actual = (
-            len(raw["request_observations"]["rows"]),
-            len(raw["metric_series"]),
-            len(raw["log_lines"]),
-            len(raw["trace_spans"]),
-            len(raw["config_revisions"]),
-        )
-        assert actual == expected_counts[entry["id"]], f"Scenario {entry['id']} mismatch: {actual}"
+        if entry["id"] in expected_counts:
+            actual = (
+                len(raw["request_observations"]["rows"]),
+                len(raw["metric_series"]),
+                len(raw["log_lines"]),
+                len(raw["trace_spans"]),
+                len(raw["config_revisions"]),
+            )
+            assert actual == expected_counts[entry["id"]], f"Scenario {entry['id']} mismatch: {actual}"

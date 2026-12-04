@@ -87,6 +87,7 @@ class FixtureCatalog:
             "seed": manifest.get("seed"), "generator": manifest.get("generator"),
             "file": entry["file"], "title": entry["title"], "official_status": manifest["official_status"],
             "sha256": sha256(content).hexdigest(),
+            **({"reasoning_adapter": entry["reasoning_adapter"]} if entry.get("reasoning_adapter") else {}),
         }
         records = {kind: raw.get(block, []) for kind, block in _BLOCKS.items()}
         for kind, entries in records.items():

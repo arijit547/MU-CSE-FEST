@@ -27,8 +27,13 @@ input, select { color: #192c21; background: var(--surface); border: 1px solid #9
 :focus-visible { outline: 2px solid #327e55; outline-offset: 3px; }
 .shell { width: min(1360px, 100% - 3rem); margin: 0 auto; }
 .masthead { background: #183528; color: #f1f6ea; }
-.identity { min-height: 3.5rem; display: flex; justify-content: space-between; align-items: center; }
+.identity { min-height: 3.5rem; padding: .45rem 0; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: .6rem; }
 .brand { font-weight: 680; font-size: 1.08rem; }
+.control-bar { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+.control-bar label { display: inline-flex; align-items: center; gap: .4rem; font-size: .84rem; font-weight: 600; }
+.control-bar select, .control-bar button { min-height: 2rem; padding: .22rem .55rem; font-size: .84rem; }
+.control-bar button.kill-off { background: rgba(255, 255, 255, .12); color: #f1f6ea; border-color: #8fb09c; }
+.kill-active { background: #b42318; border-color: #f08a7e; color: #fff; }
 .label { display: inline-block; width: fit-content; flex-shrink: 0; border-radius: 999px; background: #e3ede1; padding: .28rem .68rem; font-size: .77rem; font-weight: 660; color: #265239; }
 .label.source { background: #e6efce; color: #233a2b; }
 .label.warning { background: #ffe1c7; color: #6d2c05; }
@@ -65,10 +70,13 @@ dd { margin: 0; }
 li + li { margin-top: .2rem; }
 .links li { margin-top: 0; }
 .recovery { border-left: 3px solid #4d8363; padding: .4rem .65rem; background: #eef4e9; margin-top: 1rem; }
+.recovery-warning { border-left-color: #c2590c; background: #fff5ea; }
 .recovery h3 { margin-top: 0; }
 .chips { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; }
+.source-tags { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; margin: .55rem 0; font-size: .84rem; }
 .metric-callouts { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: .75rem; margin-bottom: 1rem; }
 .metric-callouts > div { background: var(--surface); border: 1px solid var(--line); border-left: 3px solid var(--green); border-radius: .5rem; padding: .75rem 1rem; }
+.metric-callouts > div.callout-warning { border-left-color: #c2590c; background: #fff9f2; }
 .metric-callouts h3 { margin-top: 0; font-size: .88rem; color: var(--muted); }
 .metric-callouts p { margin-bottom: 0; }
 .reasoning-box { margin-top: 1rem; padding: .75rem .9rem; border-radius: .45rem; background: #f3f7f0; border: 1px solid var(--line); }
@@ -76,6 +84,20 @@ li + li { margin-top: .2rem; }
 .guardrail-alert { margin: .65rem 0; padding: .55rem .75rem; border-radius: .35rem; background: #ffe9d6; border: 1px solid #d99b66; color: #5b2504; }
 .review-form { margin-top: 1rem; padding-top: .85rem; border-top: 1px solid var(--line); }
 .review-form .controls { display: flex; flex-wrap: wrap; gap: .6rem; }
+.plan-edit { margin-top: .75rem; padding-top: .75rem; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: .4rem; }
+.collapsible-panel { margin-bottom: 1rem; }
+.collapsible-panel summary { cursor: pointer; list-style: none; }
+.collapsible-panel summary::-webkit-details-marker { display: none; }
+.collapsible-panel summary h2::before { content: "▸ "; color: var(--muted); }
+.collapsible-panel details[open] > summary h2::before { content: "▾ "; }
+.trajectory-list { list-style: none; padding: 0; margin: .85rem 0 0; display: grid; gap: .6rem; }
+.trajectory-list li { padding: .65rem .8rem; border: 1px solid var(--line); border-radius: .45rem; background: #f3f7f0; }
+.trajectory-list li + li { margin-top: 0; }
+.trajectory-list p { margin: .35rem 0; }
+.pir-box { margin-top: .85rem; padding: .85rem 1rem; border: 1px solid var(--line); border-radius: .45rem; background: #f3f7f0; }
+.pir-box h3 { margin-top: .85rem; }
+.pir-box h3:first-child { margin-top: 0; }
+.pir-box ul { margin: .4rem 0 0; padding-left: 1.2rem; }
 .controls label { display: inline-flex; flex-direction: column; gap: .35rem; margin-top: .55rem; }
 .buttons { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .6rem; }
 .notification { background: #e0eee0; border: 1px solid #a8c6b0; padding: .55rem .75rem; border-radius: .35rem; }
