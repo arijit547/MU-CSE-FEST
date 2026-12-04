@@ -59,16 +59,21 @@ class FixtureCatalog:
     def manifest(self) -> dict:
         return json.loads((self.path / "index.json").read_text(encoding="utf-8"))
 
-    def list_scenarios(self) -> list[dict]:
-        return [item for item in self.manifest()["scenarios"] if not item.get("recovery_only")]
+    def _entries(self, manifest: dict) -> list[dict]:
+        return [*manifest["scenarios"], *manifest.get("variants", [])]
+
+    def list_scenarios(self, *, include_variants: bool = False) -> list[dict]:
+        manifest = self.manifest()
+        pool = self._entries(manifest) if include_variants else manifest["scenarios"]
+        return [item for item in pool if not item.get("recovery_only")]
 
     def recovery_for(self, dataset_id: str) -> str | None:
-        entry = next((item for item in self.manifest()["scenarios"] if item["id"] == dataset_id), None)
+        entry = next((item for item in self._entries(self.manifest()) if item["id"] == dataset_id), None)
         return entry.get("recovery_dataset") if entry else None
 
     def load(self, dataset_id: str) -> FixtureBundle:
         manifest = self.manifest()
-        entry = next((item for item in manifest["scenarios"] if item["id"] == dataset_id), None)
+        entry = next((item for item in self._entries(manifest) if item["id"] == dataset_id), None)
         if entry is None:
             raise NotFoundError(dataset_id)
         path = (self.path / entry["file"]).resolve()

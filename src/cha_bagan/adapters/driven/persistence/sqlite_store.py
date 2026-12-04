@@ -24,6 +24,11 @@ class SQLiteAuditStore:
                     payload TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS incident_event_stream ON incident_events(incident_id, sequence);
+                CREATE TABLE IF NOT EXISTS operator_corrections (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    incident_id TEXT NOT NULL,
+                    payload TEXT NOT NULL
+                );
             """)
 
     @contextmanager
@@ -89,6 +94,18 @@ class SQLiteAuditStore:
                                       (incident_id,))
             return [{"sequence": sequence, **json.loads(event)} for sequence, event in rows]
 
+    def save_correction(self, correction: dict) -> None:
+        with self.connection(write=True) as connection:
+            connection.execute(
+                "INSERT INTO operator_corrections (incident_id, payload) VALUES (?, ?)",
+                (correction["incident_id"], json.dumps(correction)),
+            )
+
+    def list_corrections(self) -> list[dict]:
+        with self.connection() as connection:
+            rows = connection.execute("SELECT payload FROM operator_corrections ORDER BY id DESC")
+            return [json.loads(row[0]) for row in rows]
+
     def ping(self) -> bool:
         try:
             with self.connection() as connection:
@@ -105,3 +122,4 @@ class SQLiteAuditStore:
     def reset(self) -> None:
         with self.connection(write=True) as connection:
             connection.execute("DELETE FROM incidents_view")
+            connection.execute("DELETE FROM operator_corrections")

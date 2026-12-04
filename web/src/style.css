@@ -66,6 +66,16 @@ li + li { margin-top: .2rem; }
 .links li { margin-top: 0; }
 .recovery { border-left: 3px solid #4d8363; padding: .4rem .65rem; background: #eef4e9; margin-top: 1rem; }
 .recovery h3 { margin-top: 0; }
+.chips { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; }
+.metric-callouts { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: .75rem; margin-bottom: 1rem; }
+.metric-callouts > div { background: var(--surface); border: 1px solid var(--line); border-left: 3px solid var(--green); border-radius: .5rem; padding: .75rem 1rem; }
+.metric-callouts h3 { margin-top: 0; font-size: .88rem; color: var(--muted); }
+.metric-callouts p { margin-bottom: 0; }
+.reasoning-box { margin-top: 1rem; padding: .75rem .9rem; border-radius: .45rem; background: #f3f7f0; border: 1px solid var(--line); }
+.reasoning-box h3 { margin-top: 0; }
+.guardrail-alert { margin: .65rem 0; padding: .55rem .75rem; border-radius: .35rem; background: #ffe9d6; border: 1px solid #d99b66; color: #5b2504; }
+.review-form { margin-top: 1rem; padding-top: .85rem; border-top: 1px solid var(--line); }
+.review-form .controls { display: flex; flex-wrap: wrap; gap: .6rem; }
 .controls label { display: inline-flex; flex-direction: column; gap: .35rem; margin-top: .55rem; }
 .buttons { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .6rem; }
 .notification { background: #e0eee0; border: 1px solid #a8c6b0; padding: .55rem .75rem; border-radius: .35rem; }

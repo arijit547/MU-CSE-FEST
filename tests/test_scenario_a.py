@@ -22,7 +22,7 @@ def catalog(tmp_path_factory):
     return FixtureCatalog(path)
 
 
-def test_compact_parser_uses_columns_window_and_scope(catalog):
+def test_compact_parser_uses_columns_window_and_scope(catalog, tmp_path):
     data = catalog.load("A")
     first = data.requests[0]
     assert first.timestamp.isoformat() == "2026-12-02T20:05:00+00:00"
@@ -30,6 +30,20 @@ def test_compact_parser_uses_columns_window_and_scope(catalog):
     assert first.raw_id == "REQ-00001"
     assert first.scoped_id == "synthetic:A:REQ-00001"
     assert len(data.requests) == 30_000
+
+    # Parser must also succeed when columns appear in a non-standard order
+    manifest = json.loads((catalog.path / "index.json").read_text(encoding="utf-8"))
+    entry = next(item for item in manifest["scenarios"] if item["id"] == "A")
+    raw = json.loads((catalog.path / entry["file"]).read_text(encoding="utf-8"))
+    cols = raw["request_observations"]["columns"]
+    reordered = list(reversed(cols))
+    raw["request_observations"]["columns"] = reordered
+    raw["request_observations"]["rows"] = [list(reversed(r)) for r in raw["request_observations"]["rows"][:5]]
+    (tmp_path / "index.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (tmp_path / entry["file"]).write_text(json.dumps(raw), encoding="utf-8")
+    reloaded = FixtureCatalog(tmp_path).load("A")
+    assert len(reloaded.requests) == 5
+    assert reloaded.requests[0] == first
 
 
 @pytest.mark.parametrize("bad", ["naive_time", "negative_offset", "row_length", "outcome", "wrong_type"])

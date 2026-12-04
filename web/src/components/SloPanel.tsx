@@ -16,6 +16,9 @@ export function SloPanel({ incident, report }: { incident: Incident; report: Slo
   const severity = report.severity ?? incident.severity;
   const severityReason = report.severity_reason ?? incident.severity_reason;
   const routes = report.impact?.routes ?? incident.impact.routes;
+  const impact = report.impact ?? incident.impact;
+  const canary = sli.canary_health;
+  const shed = sli.rate_limit_shed;
   const page = report.burn.some((tier) => tier.fired && tier.notification === "page");
   return <>
     <section className="stats" aria-label="Traffic and severity">
@@ -24,6 +27,22 @@ export function SloPanel({ incident, report }: { incident: Incident; report: Slo
       <div><h2>Raw error rate</h2><strong>{percent(sli.raw.error_rate)}</strong><p>{count(sli.raw.errors)} / {count(sli.raw.count)} observed attempts</p></div>
       <div><h2>Impact severity</h2><strong>{severity}</strong><p>{severityReason}</p></div>
     </section>
+    {((canary && canary.count > 0) || (shed && shed.count > 0) || impact.retry_attempts > 0) &&
+      <section className="metric-callouts" aria-label="Corrected §17 isolation metrics">
+        {canary && canary.count > 0 && <div>
+          <h3>Canary health (separate from steady-state SLO)</h3>
+          <p><strong>{percent(canary.error_rate)} error rate</strong> · {count(canary.errors)} / {count(canary.count)} canary requests</p>
+        </div>}
+        {shed && shed.count > 0 && <div>
+          <h3>Local rate-limiter shed</h3>
+          <p><strong>{percent(shed.share)} of traffic shed</strong> · {count(shed.count)} HTTP 429 (RL) responses</p>
+        </div>}
+        {impact.retry_attempts > 0 && <div>
+          <h3>Retry amplification</h3>
+          <p><strong>{impact.load_amplification_factor?.toFixed(2) ?? "—"}× load amplification</strong> · {count(impact.retry_attempts)} retry attempts
+            {impact.attempts_per_failed_request ? ` · ${impact.attempts_per_failed_request.toFixed(2)} attempts / failed request` : ""}</p>
+        </div>}
+      </section>}
     <div className="pair">
       <section className="panel">
         <h2>Edge indicator</h2>

@@ -3,7 +3,13 @@ from datetime import datetime
 from hashlib import sha256
 
 from cha_bagan.application.pipeline import classify_severity, collect_incident
-from cha_bagan.domain.ports import AuditStore, Clock, FixtureSource, Remediation
+from cha_bagan.domain.ports import (
+    AuditStore,
+    Clock,
+    FixtureSource,
+    Reasoning,
+    Remediation,
+)
 from cha_bagan.domain.services.lifecycle import (
     CommandError,
     NotFoundError,
@@ -19,22 +25,26 @@ def _public(incident: dict) -> dict:
 
 class IncidentService:
     def __init__(self, fixtures: FixtureSource, store: AuditStore, cluster: Remediation,
-                 clock_for: Callable[[datetime], Clock], config: dict):
+                 clock_for: Callable[[datetime], Clock], config: dict, reasoning: Reasoning | None = None):
         self.fixtures, self.store, self.cluster = fixtures, store, cluster
         self.clock_for = clock_for
         self.config = config
+        self.reasoning = reasoning
 
     def scenarios(self) -> list[dict]:
         return self.fixtures.list_scenarios()
 
     def run_scenario(self, dataset_id: str) -> dict:
-        if not any(item["id"] == dataset_id for item in self.scenarios()):
+        if not any(item["id"] == dataset_id for item in self.fixtures.list_scenarios(include_variants=True)):
             raise NotFoundError(dataset_id)
         bundle = self.fixtures.load(dataset_id)
         if bundle.provenance["source_profile"] != "synthetic":
             raise CommandError("SOURCE_UNSUPPORTED", "This replay accepts the synthetic source profile.")
-        incident, events = collect_incident(bundle, self.config["slo"], self.config["policies"],
-                                            self.clock_for(bundle.end))
+        corrections = self.store.list_corrections()
+        incident, events = collect_incident(
+            bundle, self.config["slo"], self.config["policies"],
+            self.clock_for(bundle.end), reasoning=self.reasoning, corrections=corrections,
+        )
         return _public(self.store.create(incident, events))
 
     def get_incident(self, incident_id: str) -> dict:
@@ -67,6 +77,52 @@ class IncidentService:
         result = evaluate(bundle, {**base_slo, "objective": objective})
         severity, severity_reason = classify_severity(result)
         return {**result, "severity": severity, "severity_reason": severity_reason, "provenance": stored}
+
+    def review_attribution(
+        self,
+        incident_id: str,
+        actor: str,
+        decision: str,
+        rationale: str,
+        override: dict | None = None,
+    ) -> dict:
+        if decision not in ("confirm", "correct"):
+            raise CommandError("INVALID_DECISION", f"Unsupported attribution review decision: {decision}.", 422)
+        saved_correction: dict | None = None
+
+        def apply(incident: dict, events: list[dict]) -> dict:
+            nonlocal saved_correction
+            prior = dict(incident["attributed_cause"])
+            if decision == "confirm":
+                incident["review_status"] = "CONFIRMED"
+                record(incident, events, "attribution_confirmed", actor, rationale=rationale)
+            else:
+                updated = {**prior}
+                override_fields = override or {}
+                for key in ("object_kind", "object_name", "revision", "file", "namespace"):
+                    if override_fields.get(key):
+                        updated[key] = override_fields[key]
+                if override_fields.get("field"):
+                    updated["fields"] = [{
+                        "path": override_fields["field"],
+                        "before": override_fields.get("previous_value"),
+                        "after": override_fields.get("current_value"),
+                    }]
+                updated["operator_rationale"] = rationale
+                incident["attributed_cause"] = updated
+                incident["review_status"] = "CORRECTED"
+                saved_correction = {
+                    "incident_id": incident_id, "dataset_id": incident["provenance"]["dataset_id"],
+                    "actor": actor, "rationale": rationale, "before": prior, "after": updated,
+                    "timestamp": incident["updated_at"],
+                }
+                record(incident, events, "attribution_corrected", actor, rationale=rationale, override=override_fields)
+            return _public(incident)
+
+        result = self.store.mutate(incident_id, apply)
+        if saved_correction is not None:
+            self.store.save_correction(saved_correction)
+        return result
 
     def approve(self, incident_id: str, actor: str, decision: str) -> dict:
         if decision not in ("approve", "reject"):

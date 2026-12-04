@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { request } from "./api";
-import { Attribution, History, Plan } from "./components/IncidentDetail";
+import { Attribution, type AttributionReviewPayload, History, Plan } from "./components/IncidentDetail";
 import { SloPanel } from "./components/SloPanel";
 import type { Dataset, Event, Incident, Receipt, Slo } from "./types";
 import "./style.css";
@@ -133,7 +133,10 @@ function App() {
         <div className="case">
           <div><h2>{incident.provenance.title}</h2><p className="muted"><code>{incident.incident_id}</code>
             {" · "}{incident.provenance.label} · seed {incident.provenance.seed}</p></div>
-          <span className="label state">{incident.status.replaceAll("_", " ")}</span>
+          <div className="chips">
+            <span className="label state">{incident.status.replaceAll("_", " ")}</span>
+            <span className="label">{incident.review_status}</span>
+          </div>
         </div>
         <SloPanel incident={incident} report={recomputed ?? incident} />
         <form className="recompute" onSubmit={(event) => { event.preventDefault(); void recompute(); }}>
@@ -144,7 +147,15 @@ function App() {
           {recomputed && <button type="button" className="secondary" onClick={() => setRecomputed(null)}>Original</button>}
         </form>
         <div className="pair review">
-          <Attribution incident={incident} />
+          <Attribution
+            incident={incident}
+            actor={actor}
+            onActorChange={setActor}
+            busy={busy}
+            onReview={(payload: AttributionReviewPayload) => {
+              void operatorCommand("attribution", payload);
+            }}
+          />
           <section className="panel">
             <h2>Operator decision</h2>
             <Plan incident={incident} />

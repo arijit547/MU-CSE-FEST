@@ -24,6 +24,17 @@ class ApprovalRequest(OperatorRequest):
     decision: Literal["approve", "reject"]
 
 
+class AttributionReviewRequest(OperatorRequest):
+    decision: Literal["confirm", "correct"]
+    rationale: Name
+    object_kind: str | None = None
+    object_name: str | None = None
+    field: str | None = None
+    previous_value: int | str | None = None
+    current_value: int | str | None = None
+    revision: str | None = None
+
+
 class ActionRequest(BaseModel):
     target: Name
     revision: Name
@@ -83,6 +94,14 @@ def build_http(commands: IncidentCommand, web_dir: Path) -> FastAPI:
     @app.get("/incidents/{incident_id}/attribution")
     def attribution(incident_id: str):
         return commands.get_incident(incident_id)["attributed_cause"]
+
+    @app.post("/incidents/{incident_id}/attribution")
+    def review_attribution(incident_id: str, body: AttributionReviewRequest):
+        override = {
+            k: v for k, v in body.model_dump().items()
+            if k not in ("actor", "decision", "rationale") and v is not None
+        }
+        return commands.review_attribution(incident_id, body.actor, body.decision, body.rationale, override or None)
 
     @app.get("/incidents/{incident_id}/evidence/{kind}/{record_id}")
     def evidence(incident_id: str, kind: str, record_id: str):

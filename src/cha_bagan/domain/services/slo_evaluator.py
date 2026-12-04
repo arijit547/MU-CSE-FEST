@@ -138,6 +138,12 @@ def evaluate(bundle: FixtureBundle, config: dict) -> dict:
 
     projected_budget = round(config["expected_requests_per_second"] * config["budget_days"] * 86400 * allowed_error)
     observed = sum(failures.values())
+    canary_total = sum(count for (flags, _), count in groups.items() if "canary" in flags)
+    canary_errors = sum(count for (flags, failed), count in groups.items() if "canary" in flags and failed)
+    shed_count = sum(count for (flags, _), count in groups.items() if "mesh_rejected" in flags)
+    retry_attempts = sum(count for (flags, _), count in groups.items() if "retry_attempt" in flags)
+    failed_retry_attempts = sum(count for (flags, failed), count in groups.items() if "retry_attempt" in flags and failed)
+    non_retry_total = raw["count"] - retry_attempts
     return {
         "sli": {
             "service": config["service"], "objective": objective, "window": display["name"],
@@ -145,6 +151,8 @@ def evaluate(bundle: FixtureBundle, config: dict) -> dict:
             "raw": raw, "edge": selected, "user_visible_error_rate": selected["error_rate"],
             "metric_edge": _metrics(bundle, display_start, config, enabled) if is_edge_service else None,
             "exclusions": excluded, "unique_excluded": raw["count"] - selected["count"] if is_edge_service else 0,
+            "canary_health": _summary(canary_total, canary_errors),
+            "rate_limit_shed": {"count": shed_count, "share": shed_count / raw["count"] if raw["count"] else 0.0},
             "coverage_status": burn_window(display)["status"],
         },
         "burn": tiers,
@@ -154,8 +162,13 @@ def evaluate(bundle: FixtureBundle, config: dict) -> dict:
             "remaining_after_observed_failures": max(0, projected_budget - observed),
             "observed_consumed_fraction": observed / projected_budget if projected_budget else None,
         },
-        "impact": {"routes": dict(impacted_routes), "eligible_routes": dict(eligible_routes),
-                   "failed_edge_requests": selected["errors"],
-                   "edge_requests": selected["count"], "retry_attempts": sum(
-                       count for (flags, _), count in groups.items() if "retry_attempt" in flags)},
+        "impact": {
+            "routes": dict(impacted_routes), "eligible_routes": dict(eligible_routes),
+            "failed_edge_requests": selected["errors"], "edge_requests": selected["count"],
+            "retry_attempts": retry_attempts,
+            "attempts_per_failed_request": (
+                (selected["errors"] + failed_retry_attempts) / selected["errors"] if selected["errors"] else 0.0
+            ),
+            "load_amplification_factor": raw["count"] / non_retry_total if non_retry_total > 0 else None,
+        },
     }
