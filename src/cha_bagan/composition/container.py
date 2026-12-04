@@ -21,9 +21,9 @@ def build_service(data_dir: Path | None = None, db_path: Path | None = None, rec
     database = db_path or Path(os.environ.get("CHA_BAGAN_DB", ROOT / ".ops" / "scenario-a.sqlite"))
     if config["adapters"]["remediation"] != "simulated":
         raise ValueError("Only the simulated remediation adapter is available")
-    config["fixtures"]["recovery_dataset"] = (
-        recovery_dataset or os.environ.get("CHA_BAGAN_RECOVERY_DATASET") or config["fixtures"]["recovery_dataset"]
-    )
+    override = recovery_dataset or os.environ.get("CHA_BAGAN_RECOVERY_DATASET")
+    config["fixtures"]["recovery_dataset_override"] = override
+    config["fixtures"]["recovery_dataset"] = override or config["fixtures"]["recovery_dataset"]
     store = SQLiteAuditStore(database)
     fixtures = FixtureCatalog(data)
     return IncidentService(fixtures, store, SimulatedCluster(), FixedClock, config), store, fixtures

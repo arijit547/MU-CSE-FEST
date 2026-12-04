@@ -17,13 +17,16 @@ export function Attribution({ incident }: { incident: Incident }) {
       </table></div>
       {cause.timeline && <p className="muted">{Object.entries(cause.timeline).map(([key, stamp]) =>
         `${key.replace("_at", "")} ${time(stamp)}`).join(" · ")}</p>}
-      <p>{cause.mechanism?.queueing}</p>
-      <p>{cause.mechanism?.rejection}</p>
+      {cause.mechanism?.queueing && <p>{cause.mechanism.queueing}</p>}
+      {cause.mechanism?.rejection && <p>{cause.mechanism.rejection}</p>}
+      {cause.ruled_out && cause.ruled_out.length > 0 && <><h3>Ruled-out alternatives</h3><ul>
+        {cause.ruled_out.map((alt) => <li key={alt}>{alt}</li>)}
+      </ul></>}
     </>}
     {cause.evidence.length > 0 && <ul className="links" aria-label="Supporting evidence">
       {cause.evidence.map((item) => <li key={`${item.kind}/${item.id}`}>
-        <a href={`/incidents/${incident.incident_id}/evidence/${item.kind}/${encodeURIComponent(item.id)}`}
-          target="_blank" rel="noreferrer">{item.kind} · {item.id}</a>
+        <a href={`/incidents/${encodeURIComponent(incident.incident_id)}/evidence/${encodeURIComponent(item.kind)}/${encodeURIComponent(item.id)}`}
+          target="_blank" rel="noopener noreferrer">{item.kind} · {item.id}</a>
       </li>)}
     </ul>}
     {cause.gaps.length > 0 && <><h3>Evidence gaps</h3><ul>{cause.gaps.map((gap) => <li key={gap}>{gap}</li>)}</ul></>}

@@ -15,11 +15,14 @@ def safety_decision(cause: dict, policy: dict, clock: Clock) -> dict:
     guards, reasons = [], []
     if change.get("actor_type") == "human" and 0 <= age <= recency:
         guards.append("human_recency")
-        reasons.append(f"{change['author']} committed the change {age / 60:g} min before this decision "
+        author = change.get("author") or "unknown-actor"
+        reasons.append(f"{author} committed the change {age / 60:g} min before this decision "
                        f"(approval required within {recency / 60:g} min).")
     identifier = change.get("change_record_id")
     pattern = policy["emergency_pattern"]
-    if identifier and re.fullmatch(pattern, identifier) and identifier in re.findall(pattern, change.get("message", "")):
+    raw_message = change.get("message")
+    message = raw_message if isinstance(raw_message, str) else ""
+    if isinstance(identifier, str) and re.fullmatch(pattern, identifier) and identifier in re.findall(pattern, message):
         guards.append("emergency_record")
         reasons.append(f"Emergency change record {identifier} requires human approval.")
 

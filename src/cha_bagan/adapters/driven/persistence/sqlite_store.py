@@ -4,6 +4,8 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
+from cha_bagan.domain.services.lifecycle import NotFoundError
+
 
 class SQLiteAuditStore:
     def __init__(self, path: Path):
@@ -43,7 +45,7 @@ class SQLiteAuditStore:
     def _load(self, connection: sqlite3.Connection, incident_id: str) -> dict:
         row = connection.execute("SELECT snapshot FROM incidents_view WHERE id = ?", (incident_id,)).fetchone()
         if row is None:
-            raise KeyError(incident_id)
+            raise NotFoundError(incident_id)
         return json.loads(row[0])
 
     def _append(self, connection: sqlite3.Connection, incident_id: str, events: list[dict]) -> None:
@@ -88,8 +90,17 @@ class SQLiteAuditStore:
             return [{"sequence": sequence, **json.loads(event)} for sequence, event in rows]
 
     def ping(self) -> bool:
-        with self.connection() as connection:
-            return connection.execute("SELECT 1").fetchone() == (1,)
+        try:
+            with self.connection() as connection:
+                tables = {
+                    row[0]
+                    for row in connection.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('incidents_view', 'incident_events')"
+                    )
+                }
+                return tables == {"incidents_view", "incident_events"}
+        except sqlite3.Error:
+            return False
 
     def reset(self) -> None:
         with self.connection(write=True) as connection:

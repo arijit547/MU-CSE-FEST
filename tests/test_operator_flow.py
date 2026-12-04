@@ -1,3 +1,4 @@
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -136,3 +137,81 @@ def test_failed_recovery_stays_open(data, tmp_path, sample, post_action):
         assert result["recovery"]["post_action_observations"] is post_action
         assert result["recovery"]["availability"] == pytest.approx(0.858)
         assert command(client, incident, "closure", {"actor": "test-operator"}).status_code == 409
+
+
+def test_validation_order_refusal_audit_and_rejection_state(api):
+    client, _ = api
+    incident = replay(client)
+    payload = action_request(incident)
+
+    # Unknown revision before approval must return 404 UNKNOWN_ID, not 409 APPROVAL_REQUIRED
+    bad_rev = command(client, incident, "actions", {**payload, "revision": "nonexistent-rev", "idempotency_key": "k-bad-rev"})
+    assert bad_rev.status_code == 404
+    assert bad_rev.json()["error"] == "UNKNOWN_ID"
+
+    # Approve and apply, then replay same idempotency_key with a different target -> 409 IDEMPOTENCY_CONFLICT
+    assert command(client, incident, "approvals", {"actor": "test-operator", "decision": "approve"}).status_code == 200
+    assert command(client, incident, "actions", payload).status_code == 200
+    diff_target = command(client, incident, "actions", {**payload, "target": "DestinationRule/payments/fx-rates-service"})
+    assert diff_target.status_code == 409
+    assert diff_target.json()["error"] == "IDEMPOTENCY_CONFLICT"
+
+    # Premature closure returns 409 VERIFICATION_REQUIRED AND persists refusal in history
+    premature = command(client, incident, "closure", {"actor": "test-operator"})
+    assert premature.status_code == 409
+    assert premature.json()["error"] == "VERIFICATION_REQUIRED"
+    history = client.get(f"/history/{incident['incident_id']}").json()
+    assert any(event["event_type"] == "closure_refused" for event in history)
+    assert any(event["event_type"] == "action_refused" for event in history)
+
+    # Rejecting a pending plan transitions to NEEDS_REVIEW (per §9) and blocks action with INVALID_STATE_TRANSITION
+    inc2 = replay(client, "A-clean-hour")
+    rejected = command(client, inc2, "approvals", {"actor": "test-operator", "decision": "reject"})
+    assert rejected.status_code == 200
+    assert rejected.json()["status"] == "NEEDS_REVIEW"
+    blocked = command(client, inc2, "actions", action_request(inc2))
+    assert blocked.status_code == 409
+    assert blocked.json()["error"] == "INVALID_STATE_TRANSITION"
+
+
+def test_health_and_ready_handle_missing_tables_and_db_errors(data, tmp_path):
+    db = tmp_path / "health.sqlite"
+    with TestClient(build_app(data_dir=data, db_path=db), raise_server_exceptions=False) as client:
+        assert client.get("/health").status_code == 200
+        assert client.get("/ready").status_code == 200
+
+        conn = sqlite3.connect(db)
+        try:
+            with conn:
+                conn.execute("DROP TABLE incidents_view")
+        finally:
+            conn.close()
+        assert client.get("/health").status_code == 200
+        assert client.get("/ready").status_code == 503
+
+        db.unlink()
+        db.mkdir()
+        assert client.get("/health").status_code == 200
+        assert client.get("/ready").status_code == 503
+
+
+def test_variant_recovery_and_recompute_severity(api):
+    client, _ = api
+    variant = replay(client, "A-variant")
+    assert command(client, variant, "approvals", {"actor": "test-operator", "decision": "approve"}).status_code == 200
+    assert command(client, variant, "actions", action_request(variant)).status_code == 200
+    verified = command(client, variant, "verification", {"actor": "test-operator"})
+    assert verified.status_code == 200
+    body = verified.json()
+    assert body["status"] == "VERIFYING"
+    assert body["recovery"]["verified"] is True
+    assert body["recovery"]["post_action_observations"] is True
+
+    # Recompute on A-sustained: dropping objective to 0.90 clears Tier 1 page and updates severity to SEV-2
+    sustained = replay(client, "A-sustained")
+    assert sustained["severity"] == "SEV-1"
+    recomputed = command(client, sustained, "slo/recompute", {"objective": 0.90})
+    assert recomputed.status_code == 200
+    recomp_body = recomputed.json()
+    assert recomp_body["severity"] == "SEV-2"
+    assert "severity_reason" in recomp_body

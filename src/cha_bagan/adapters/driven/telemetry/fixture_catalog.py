@@ -5,6 +5,7 @@ from math import isfinite
 from pathlib import Path
 
 from cha_bagan.domain.models import FixtureBundle, RequestObservation
+from cha_bagan.domain.services.lifecycle import NotFoundError
 
 _REQUIRED = {"timestamp", "route", "service", "outcome", "attempt_number", "is_canary", "mesh_rejected", "latency_ms"}
 _BLOCKS = {"metric": "metric_series", "log": "log_lines", "trace": "trace_spans", "change": "config_revisions"}
@@ -61,11 +62,15 @@ class FixtureCatalog:
     def list_scenarios(self) -> list[dict]:
         return [item for item in self.manifest()["scenarios"] if not item.get("recovery_only")]
 
+    def recovery_for(self, dataset_id: str) -> str | None:
+        entry = next((item for item in self.manifest()["scenarios"] if item["id"] == dataset_id), None)
+        return entry.get("recovery_dataset") if entry else None
+
     def load(self, dataset_id: str) -> FixtureBundle:
         manifest = self.manifest()
         entry = next((item for item in manifest["scenarios"] if item["id"] == dataset_id), None)
         if entry is None:
-            raise KeyError(dataset_id)
+            raise NotFoundError(dataset_id)
         path = (self.path / entry["file"]).resolve()
         if not path.is_relative_to(self.path):
             raise ValueError("Fixture path must be inside the data directory")

@@ -1,5 +1,6 @@
 from collections import Counter
 from datetime import datetime, timedelta
+from math import isfinite
 
 from cha_bagan.domain.models import FixtureBundle
 
@@ -31,16 +32,29 @@ def _population(groups: dict, enabled: frozenset) -> dict:
 def _metrics(bundle: FixtureBundle, start, config: dict, enabled: frozenset) -> dict | None:
     buckets: dict = {}
     for event in bundle.records["metric"]:
-        name = event["name"]
-        labels = event.get("labels", {})
-        if name not in ("http_requests_total", "http_requests_errors_total") or labels.get("service") != config["service"]:
+        name = event.get("name")
+        labels = event.get("labels")
+        if (name not in ("http_requests_total", "http_requests_errors_total")
+                or not isinstance(labels, dict) or labels.get("service") != config["service"]):
             continue
-        if (datetime.fromisoformat(event["window_start"]) != start
-                or datetime.fromisoformat(event["window_end"]) != bundle.end):
+        try:
+            win_start = datetime.fromisoformat(event["window_start"])
+            win_end = datetime.fromisoformat(event["window_end"])
+        except (KeyError, TypeError, ValueError):
             continue
-        flags = _exclusions(labels["attempt_number"], labels["is_canary"], labels["mesh_rejected"])
+        if win_start.tzinfo is None or win_end.tzinfo is None or win_start != start or win_end != bundle.end:
+            continue
+        attempt, is_canary, mesh_rejected = (
+            labels.get("attempt_number"), labels.get("is_canary"), labels.get("mesh_rejected"),
+        )
+        value = event.get("value")
+        if (type(attempt) is not int or attempt < 1
+                or type(is_canary) is not bool or type(mesh_rejected) is not bool
+                or type(value) not in (int, float) or not isfinite(value) or value < 0):
+            continue
+        flags = _exclusions(attempt, is_canary, mesh_rejected)
         bucket = buckets.setdefault(flags, {})
-        bucket[name] = bucket.get(name, 0) + event["value"]
+        bucket[name] = bucket.get(name, 0) + value
     if not buckets or any(set(bucket) != {"http_requests_total", "http_requests_errors_total"}
                           for bucket in buckets.values()):
         return None

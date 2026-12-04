@@ -8,6 +8,14 @@ from cha_bagan.domain.services.safety_chain import propose, safety_decision
 from cha_bagan.domain.services.slo_evaluator import evaluate
 
 
+def classify_severity(result: dict) -> tuple[str, str]:
+    if any(tier["fired"] and tier["notification"] == "page" for tier in result["burn"]):
+        return "SEV-1", "A paging tier crossed both burn windows."
+    if result["impact"]["failed_edge_requests"]:
+        return "SEV-2", "Measured edge impact on the affected route. No paging tier met both windows."
+    return "SEV-3", "No eligible request failures were observed in the display window."
+
+
 def collect_incident(bundle: FixtureBundle, slo: dict, policy: dict, clock: Clock) -> tuple[dict, list[dict]]:
     provenance = bundle.provenance
     identity = ":".join(provenance[key] for key in ("source_profile", "dataset_id", "sha256"))
@@ -15,12 +23,7 @@ def collect_incident(bundle: FixtureBundle, slo: dict, policy: dict, clock: Cloc
     result = evaluate(bundle, slo)
     cause = attribute(bundle)
     impact = result["impact"]
-    if any(tier["fired"] and tier["notification"] == "page" for tier in result["burn"]):
-        severity, severity_reason = "SEV-1", "A paging tier crossed both burn windows."
-    elif impact["failed_edge_requests"]:
-        severity, severity_reason = "SEV-2", "Measured edge impact on the affected route. No paging tier met both windows."
-    else:
-        severity, severity_reason = "SEV-3", "No eligible request failures were observed in the display window."
+    severity, severity_reason = classify_severity(result)
     decision = safety_decision(cause, policy, clock)
     plan = propose(cause, decision, impact)
     incident = {

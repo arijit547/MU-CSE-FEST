@@ -13,13 +13,16 @@ function burn(window: BurnWindow) {
 
 export function SloPanel({ incident, report }: { incident: Incident; report: Slo }) {
   const { sli, budget } = report;
+  const severity = report.severity ?? incident.severity;
+  const severityReason = report.severity_reason ?? incident.severity_reason;
+  const routes = report.impact?.routes ?? incident.impact.routes;
   const page = report.burn.some((tier) => tier.fired && tier.notification === "page");
   return <>
     <section className="stats" aria-label="Traffic and severity">
       <div><h2>Edge availability</h2><strong>{percent(sli.edge.availability)}</strong><p>{percent(sli.objective, 1)} objective</p></div>
       <div><h2>Edge error rate</h2><strong>{percent(sli.edge.error_rate)}</strong><p>{count(sli.edge.errors)} / {count(sli.edge.count)} eligible requests</p></div>
       <div><h2>Raw error rate</h2><strong>{percent(sli.raw.error_rate)}</strong><p>{count(sli.raw.errors)} / {count(sli.raw.count)} observed attempts</p></div>
-      <div><h2>Impact severity</h2><strong>{incident.severity}</strong><p>{incident.severity_reason}</p></div>
+      <div><h2>Impact severity</h2><strong>{severity}</strong><p>{severityReason}</p></div>
     </section>
     <div className="pair">
       <section className="panel">
@@ -36,7 +39,7 @@ export function SloPanel({ incident, report }: { incident: Incident; report: Slo
           </tr>)}</tbody>
         </table></div>
         <p className="muted">Metric cross-check {sli.metric_edge ? percent(sli.metric_edge.error_rate) : "unavailable"}</p>
-        {Object.entries(incident.impact.routes).map(([route, failures]) =>
+        {Object.entries(routes).map(([route, failures]) =>
           <p key={route}><code>{route}</code> · {count(failures)} failed edge requests</p>)}
       </section>
       <section className="panel">

@@ -12,6 +12,9 @@ export type Slo = {
       availability_delta_without_rule: number | null }>;
   };
   burn: Tier[];
+  severity?: string;
+  severity_reason?: string;
+  impact?: { routes: Record<string, number>; failed_edge_requests: number; edge_requests: number; retry_attempts: number };
   budget: {
     days: number; assumed_requests_per_second: number; projected_failed_requests_allowed: number;
     observed_failures: number; remaining_after_observed_failures: number; observed_consumed_fraction: number | null;
@@ -19,16 +22,16 @@ export type Slo = {
 };
 export type Evidence = { kind: string; id: string };
 export type Provenance = {
-  label: string; seed: number; dataset_id: string; title: string; official_status: string; file: string;
+  label: string; seed: number | null; dataset_id: string; title: string; official_status: string; file: string;
 };
 export type Incident = Slo & {
   incident_id: string; status: string; severity: string; severity_reason: string; provenance: Provenance;
   impact: { routes: Record<string, number>; failed_edge_requests: number; edge_requests: number; retry_attempts: number };
   attributed_cause: {
-    status: string; object_kind?: string; object_name?: string; namespace?: string; revision?: string;
-    caller?: string; callee?: string; file?: string; timeline?: Record<string, string>;
+    status: string; object_kind?: string; object_name?: string; namespace?: string | null; revision?: string;
+    caller?: string; callee?: string; file?: string | null; timeline?: Record<string, string>;
     fields?: { path: string; before: number; after: number }[];
-    mechanism?: { queueing: string; rejection: string }; gaps: string[]; evidence: Evidence[];
+    mechanism?: { queueing: string; rejection: string }; ruled_out?: string[]; gaps: string[]; evidence: Evidence[];
   };
   safety_decision: { reason: string; refusing_guard: string | null; approval_guards: string[] };
   plan: null | {

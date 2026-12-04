@@ -64,8 +64,8 @@ def _evidence(case: str, random: Random, onset: datetime) -> dict:
 
 
 def _dataset(case: str, random: Random, prior_rate: int | None, exclusions: bool, recovery: bool) -> dict:
-    onset = BASE_ONSET + timedelta(days=2 if case == "A-variant" else 0)
-    clean = case == "A-recovery"
+    onset = BASE_ONSET + timedelta(days=2 if case in ("A-variant", "A-variant-recovery") else 0)
+    clean = case in ("A-recovery", "A-variant-recovery")
     if recovery:
         onset += timedelta(minutes=5)
     history = 0 if prior_rate is None else 3300
@@ -125,16 +125,20 @@ def seed_datasets(path: Path, seed: int = SEED) -> dict:
         ("A-emergency", "Scenario A · Emergency change record", None),
         ("A-recovery", "Scenario A · Clean post-action observations", None),
         ("A-recovery-failed", "Scenario A · Failed post-action observations", None),
+        ("A-variant-recovery", "Scenario A · Clean post-action observations (variant)", None),
     ]
     for case, title, prior in scenarios:
-        recovery = case in ("A-recovery", "A-recovery-failed")
+        recovery = case in ("A-recovery", "A-recovery-failed", "A-variant-recovery")
         data = _dataset(case, Random(f"{seed}:{case}"), prior, case == "A-exclusions", recovery)
         filename = f"scenario-{case}.compact.json"
         content = json.dumps(data, separators=(",", ":")).encode()
         (path / filename).write_bytes(content)
-        manifest["scenarios"].append({
+        entry = {
             "id": case, "title": title, "file": filename, "sha256": sha256(content).hexdigest(),
             "rows": len(data["request_observations"]["rows"]), "recovery_only": recovery,
-        })
+        }
+        if case == "A-variant":
+            entry["recovery_dataset"] = "A-variant-recovery"
+        manifest["scenarios"].append(entry)
     (path / "index.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return manifest

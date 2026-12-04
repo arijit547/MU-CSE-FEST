@@ -44,7 +44,8 @@
       "file": "scenario-A-variant.compact.json",
       "sha256": "999cb727e1a26c2616074d72549f2ab0836737fb3dc36b36e99a7c4c7d811de7",
       "rows": 30000,
-      "recovery_only": false
+      "recovery_only": false,
+      "recovery_dataset": "A-variant-recovery"
     },
     {
       "id": "A-missing",
@@ -91,6 +92,14 @@
       "title": "Scenario A · Failed post-action observations",
       "file": "scenario-A-recovery-failed.compact.json",
       "sha256": "5a56edb7e66cc18c5c5431a85f1cd22ee5f955fe39ab238b611db79b66a1868f",
+      "rows": 30000,
+      "recovery_only": true
+    },
+    {
+      "id": "A-variant-recovery",
+      "title": "Scenario A · Clean post-action observations (variant)",
+      "file": "scenario-A-variant-recovery.compact.json",
+      "sha256": "3ef57d92fd3938c1b9ff15f3ba9bf5f47ee1885e08b5886c47bd1ebad3ab91a5",
       "rows": 30000,
       "recovery_only": true
     }

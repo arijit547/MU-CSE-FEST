@@ -5,17 +5,22 @@ class CommandError(Exception):
         self.status = status
 
 
+class NotFoundError(CommandError):
+    def __init__(self, identifier: str):
+        super().__init__("UNKNOWN_ID", f"The requested identifier is unknown: {identifier}.", status=404)
+
+
 _TRANSITIONS = {
     "DETECTED": {"ATTRIBUTING"},
     "ATTRIBUTING": {"ATTRIBUTED", "NEEDS_REVIEW"},
     "ATTRIBUTED": {"PLANNING"},
-    "NEEDS_REVIEW": set(),
-    "PLANNING": {"AWAITING_APPROVAL", "ESCALATED"},
-    "AWAITING_APPROVAL": {"EXECUTING", "ESCALATED"},
+    "NEEDS_REVIEW": {"ATTRIBUTING"},
+    "PLANNING": {"AWAITING_APPROVAL", "EXECUTING", "ESCALATED"},
+    "AWAITING_APPROVAL": {"EXECUTING", "NEEDS_REVIEW", "ESCALATED"},
     "EXECUTING": {"VERIFYING", "ESCALATED"},
-    "VERIFYING": {"RESOLVED", "ESCALATED"},
-    "RESOLVED": set(),
-    "ESCALATED": set(),
+    "VERIFYING": {"RESOLVED", "PLANNING", "ESCALATED"},
+    "RESOLVED": {"ATTRIBUTING"},
+    "ESCALATED": {"PLANNING"},
 }
 
 

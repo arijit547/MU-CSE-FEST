@@ -1,5 +1,6 @@
 from collections import defaultdict
 from datetime import UTC, datetime
+from math import isfinite
 
 from cha_bagan.domain.models import FixtureBundle
 
@@ -56,18 +57,19 @@ def attribute(bundle: FixtureBundle) -> dict:
         refs = [_reference("log", log)]
         overflows = {}
         for metric in bundle.records["metric"]:
-            labels = metric.get("labels", {})
+            labels = metric.get("labels") or {}
             value = metric.get("value")
             start = _timestamp(metric, "window_start")
             end = _timestamp(metric, "window_end")
-            name = metric["name"]
+            name = metric.get("name")
             if not (start and end and start < end and bundle.start <= start <= time):
                 continue
             if name == PENDING_OVERFLOW and time >= end:
                 continue
             if (name in (CONNECTION_OVERFLOW, PENDING_OVERFLOW)
                     and labels.get("reporter") == "source" and labels.get("caller") == caller
-                    and labels.get("callee") == callee and type(value) in (int, float) and value > 0):
+                    and labels.get("callee") == callee
+                    and type(value) in (int, float) and isfinite(value) and value > 0):
                 overflows[name] = metric
         refs.extend(_reference("metric", metric) for metric in overflows.values())
         if CONNECTION_OVERFLOW not in overflows:
@@ -78,27 +80,28 @@ def attribute(bundle: FixtureBundle) -> dict:
         linked = [span for span in bundle.records["trace"] if trace_id and span.get("trace_id") == trace_id]
         caller_span = next(
             (span for span in linked if span.get("service") == caller and span.get("span_kind") == "CLIENT"
-             and span.get("attributes", {}).get("peer.service") == callee
-             and span["attributes"].get("http.response.status_code") == 503), None,
+             and (span.get("attributes") or {}).get("peer.service") == callee
+             and (span.get("attributes") or {}).get("http.response.status_code") == 503), None,
         )
+        callee_spans = [
+            span for span in linked if span.get("service") == callee and span.get("span_kind") == "SERVER"
+        ]
         if caller_span:
             refs.append(_reference("trace", caller_span))
-            callee_spans = [span for span in linked if span.get("service") == callee and span.get("span_kind") == "SERVER"]
-            if callee_spans:
-                refs.extend(_reference("trace", span) for span in callee_spans)
-                gaps.append(f"A {callee} SERVER span exists on this trace. The rejected request path requires review.")
-            else:
-                gaps.append(f"No {callee} SERVER span is present on the linked trace. Sampling can also hide spans.")
         else:
-            callee_spans = []
             gaps.append(f"No correlated {caller} CLIENT 503 span is available.")
+        if callee_spans:
+            refs.extend(_reference("trace", span) for span in callee_spans)
+            gaps.append(f"A {callee} SERVER span exists on this trace. The rejected request path requires review.")
+        elif caller_span:
+            gaps.append(f"No {callee} SERVER span is present on the linked trace. Sampling can also hide spans.")
         changes = _changes(bundle, callee, time)
         if len(changes) != 1:
             gaps.append("A unique synced DestinationRule revision for the upstream with both lowered pool limits is unavailable.")
         if changes:
             refs.extend(_reference("change", change) for group in changes for change in group)
         partial.extend(refs)
-        if len(changes) == 1 and len(overflows) == 2 and not callee_spans:
+        if len(changes) == 1 and len(overflows) == 2 and caller_span is not None and not callee_spans:
             candidates.append((caller, callee, changes[0], refs, overflows))
 
     unique = {(caller, callee, changes[0]["id"]): (caller, callee, changes, refs, metrics)
@@ -127,6 +130,16 @@ def attribute(bundle: FixtureBundle) -> dict:
             "rejection": f"{PENDING_OVERFLOW} ({metrics[PENDING_OVERFLOW]['value']}) records fast HTTP 503 "
                          f"rejections with UO at {caller} before the rejected requests reach {callee}.",
         },
+        "ruled_out": [
+            (
+                f"Caller application failure on {caller}: outbound sidecar logged 503 with UO and "
+                f"{PENDING_OVERFLOW}={metrics[PENDING_OVERFLOW]['value']} before requests reached {callee}."
+            ),
+            (
+                f"Upstream {callee} application 503: no {callee} SERVER span appeared on the correlated failing trace "
+                "(subject to trace sampling)."
+            ),
+        ],
     }
 
 

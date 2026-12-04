@@ -43,10 +43,6 @@ def build_http(commands: IncidentCommand, web_dir: Path) -> FastAPI:
     def command_error(_request: Request, error: CommandError):
         return JSONResponse({"error": error.code, "message": str(error)}, status_code=error.status)
 
-    @app.exception_handler(KeyError)
-    def missing_id(_request: Request, _error: KeyError):
-        return JSONResponse({"error": "UNKNOWN_ID", "message": "The requested identifier is unknown."}, status_code=404)
-
     @app.get("/", include_in_schema=False)
     def operator_screen():
         index = web_dir / "index.html"
@@ -56,6 +52,9 @@ def build_http(commands: IncidentCommand, web_dir: Path) -> FastAPI:
                             status_code=503)
 
     @app.get("/health")
+    def liveness():
+        return {"status": "alive", "remediation": "simulated"}
+
     @app.get("/ready")
     def readiness(response: Response):
         try:
@@ -109,8 +108,11 @@ def build_http(commands: IncidentCommand, web_dir: Path) -> FastAPI:
         return commands.verify(incident_id, body.actor)
 
     @app.post("/incidents/{incident_id}/closure")
-    def closure(incident_id: str, body: OperatorRequest):
-        return commands.close(incident_id, body.actor)
+    def closure(incident_id: str, body: OperatorRequest, response: Response):
+        result = commands.close(incident_id, body.actor)
+        if "error" in result:
+            response.status_code = 409
+        return result
 
     @app.post("/incidents/{incident_id}/slo/recompute")
     def recompute(incident_id: str, body: ObjectiveRequest):
