@@ -24,6 +24,7 @@ STATE_DIR_NAME = ".gitops-state"
 RECEIPTS_FILE_NAME = "receipts.json"
 PRS_FILE_NAME = "prs.json"
 CONTROLLER_FILE_NAME = "controller.json"
+CLUSTER_STATE_FILE_NAME = "cluster_state.json"
 
 _WORKSPACE_ROOT = Path(__file__).resolve().parents[5]
 _BASE_REVISION_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._/-]{0,127}$")
@@ -221,6 +222,16 @@ def init_gitops_repo(
             "controller": controller,
             "reconcile_interval_seconds": reconcile_interval_seconds,
             "auto_sync_enabled": True,
+        },
+    )
+    _write_json(
+        repo_path / STATE_DIR_NAME / CLUSTER_STATE_FILE_NAME,
+        {
+            "controller": controller,
+            "manifest_path": DEFAULT_MANIFEST_RELPATH,
+            "synced_revision": faulty_sha,
+            "document": faulty_doc,
+            "reverted": False,
         },
     )
 
@@ -608,6 +619,31 @@ class GitPRRemediation:
                 _set_auto_sync(True)
                 return {"ok": True, "auto_sync_enabled": True, "controller": controller}
 
+            cluster_state_file = repo_path / STATE_DIR_NAME / CLUSTER_STATE_FILE_NAME
+
+            def _sync_controller_state(commit_sha: str) -> None:
+                ctrl_cfg = _read_json(controller_file, default={})
+                if ctrl_cfg.get("simulate_sync_stale"):
+                    return
+                raw_manifest = _git(repo_path, "show", f"{commit_sha}:{manifest_relpath}")
+                parsed_doc = yaml.safe_load(raw_manifest)
+                if ctrl_cfg.get("simulate_controller_revert"):
+                    existing_state = _read_json(cluster_state_file, default={})
+                    existing_state["reverted"] = True
+                    existing_state["controller"] = controller
+                    _write_json(cluster_state_file, existing_state)
+                    return
+                _write_json(
+                    cluster_state_file,
+                    {
+                        "controller": controller,
+                        "manifest_path": manifest_relpath,
+                        "synced_revision": commit_sha,
+                        "document": parsed_doc,
+                        "reverted": False,
+                    },
+                )
+
             def merge_pr(state: dict[str, Any]) -> dict[str, Any]:
                 _git(repo_path, "checkout", "main")
                 try:
@@ -620,6 +656,7 @@ class GitPRRemediation:
                 state["merged"] = True
                 state["pr_state"] = "MERGED"
                 _save_pr_state("MERGED")
+                _sync_controller_state(merge_sha)
                 return {
                     "ok": True,
                     "merged_into": "main",
@@ -653,6 +690,7 @@ class GitPRRemediation:
                     raise
                 revert_sha = _git(repo_path, "rev-parse", "HEAD")
                 state["revert_commit_sha"] = revert_sha
+                _sync_controller_state(revert_sha)
                 return {
                     "ok": True,
                     "reverted_commit_sha": target_sha,
@@ -664,12 +702,26 @@ class GitPRRemediation:
                 if sync_readback is not None:
                     observed = sync_readback(repo_path, state)
                 else:
-                    live_doc = yaml.safe_load(manifest_file.read_text(encoding="utf-8"))
+                    if not cluster_state_file.is_file():
+                        return {
+                            "ok": False,
+                            "matched": False,
+                            "error": "SYNC_READBACK_UNAVAILABLE: controller cluster state has not synced.",
+                        }
+                    cluster_state = _read_json(cluster_state_file, default={})
+                    if cluster_state.get("reverted"):
+                        return {
+                            "ok": False,
+                            "matched": False,
+                            "error": f"CONTROLLER_REVERT_DETECTED: {controller} reverted applied manifest state.",
+                            "observed": cluster_state,
+                        }
+                    live_doc = cluster_state.get("document")
                     if not isinstance(live_doc, dict):
                         return {
                             "ok": False,
                             "matched": False,
-                            "error": "SYNC_READBACK_INVALID: live manifest is not a YAML mapping.",
+                            "error": "SYNC_READBACK_INVALID: controller cluster manifest is not a YAML mapping.",
                         }
                     live_fields: dict[str, Any] = {}
                     for item in diff:
@@ -680,9 +732,10 @@ class GitPRRemediation:
                         "ok": True,
                         "synced": True,
                         "controller": controller,
-                        "revision": state["merge_commit_sha"],
+                        "revision": cluster_state.get("synced_revision"),
                         "document": live_doc,
                         "fields": live_fields,
+                        "readback_source": "controller_cluster_state",
                     }
 
                 if observed is False:

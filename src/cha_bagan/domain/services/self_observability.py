@@ -211,6 +211,10 @@ class PlatformTelemetryMonitor:
         self._dependencies: dict[str, _DependencyState] = {}
         self._last_heartbeat: float | None = None
         self._last_scrape: float | None = None
+        self._earliest_span_epoch: float | None = None
+        self._min_burn_samples: int = 5
+        self._controller_reverts: list[dict[str, Any]] = []
+        self._last_queue_stats: dict[str, Any] | None = None
 
     def register_breaker(self, name: str, breaker: CircuitBreaker) -> None:
         self._breakers[name] = breaker
@@ -237,6 +241,8 @@ class PlatformTelemetryMonitor:
             stage=stage, duration_ms=duration, ok=ok_bool, attributes=attrs, timestamp_epoch=ts
         )
         self._spans.append(record)
+        if ts is not None:
+            self._earliest_span_epoch = ts if self._earliest_span_epoch is None else min(self._earliest_span_epoch, ts)
         self._total_requests += 1
         self._stage_totals[stage] += 1
         if not ok_bool:
@@ -309,6 +315,21 @@ class PlatformTelemetryMonitor:
         self._last_scrape = ts if self._last_scrape is None else max(self._last_scrape, ts)
         return self._last_scrape
 
+    def record_controller_revert(
+        self,
+        target: str,
+        reason: str,
+        *,
+        timestamp_epoch: float,
+    ) -> dict[str, Any]:
+        ts = _require_finite_float(timestamp_epoch, "timestamp_epoch")
+        entry = {"target": str(target), "reason": str(reason), "timestamp_epoch": ts}
+        self._controller_reverts.append(entry)
+        return entry
+
+    def clear_controller_reverts(self) -> None:
+        self._controller_reverts.clear()
+
     def _window_spans(self, now_epoch: float, window_seconds: int) -> list[_StageSpanRecord]:
         matched: list[_StageSpanRecord] = []
         for span in self._spans:
@@ -326,7 +347,23 @@ class PlatformTelemetryMonitor:
         spans = self._window_spans(now_epoch, seconds)
         count = len(spans)
         errors = sum(1 for span in spans if not span.ok)
-        rate = (errors / count / allowed_error) if count > 0 else 0.0
+        horizon = (
+            max(0.0, now_epoch - self._earliest_span_epoch)
+            if self._earliest_span_epoch is not None
+            else 0.0
+        )
+        if count == 0:
+            status = "NO_DATA"
+            rate: float | None = None
+        elif count < self._min_burn_samples:
+            status = "INSUFFICIENT_SAMPLES"
+            rate = None
+        elif seconds > 300 and horizon < seconds:
+            status = "COVERAGE_UNAVAILABLE"
+            rate = None
+        else:
+            status = "AVAILABLE"
+            rate = errors / count / allowed_error
         return {
             "name": window["name"],
             "seconds": seconds,
@@ -334,7 +371,7 @@ class PlatformTelemetryMonitor:
             "errors": errors,
             "error_rate": (errors / count) if count > 0 else 0.0,
             "rate": rate,
-            "status": "AVAILABLE" if count > 0 else "NO_DATA",
+            "status": status,
         }
 
     def evaluate_platform_slo(
@@ -346,6 +383,8 @@ class PlatformTelemetryMonitor:
         collector_outage_seconds: float | None = None,
         scrape_age_seconds: float | None = None,
         max_scrape_age_seconds: float | None = None,
+        queue_stats: dict[str, Any] | None = None,
+        max_queue_age_seconds: float = 60.0,
     ) -> dict[str, Any]:
         now_f = _require_finite_float(now_epoch, "now_epoch")
         eff_objective = (
@@ -419,8 +458,10 @@ class PlatformTelemetryMonitor:
             short_eval = self._evaluate_burn_window(now_f, tier["short"], allowed_error)
             threshold = float(tier["threshold"])
             fired = (
-                long_eval["count"] > 0
-                and short_eval["count"] > 0
+                long_eval["status"] == "AVAILABLE"
+                and short_eval["status"] == "AVAILABLE"
+                and long_eval["rate"] is not None
+                and short_eval["rate"] is not None
                 and long_eval["rate"] >= threshold
                 and short_eval["rate"] >= threshold
             )
@@ -524,6 +565,38 @@ class PlatformTelemetryMonitor:
             "reason": dead_man_reason,
         }
 
+        # §14B Alert (2): worker stall or action queue age exceeds threshold
+        eff_queue = queue_stats if queue_stats is not None else self._last_queue_stats
+        if queue_stats is not None:
+            self._last_queue_stats = dict(queue_stats)
+        oldest_pending = float((eff_queue or {}).get("oldest_pending_age_seconds", 0.0))
+        expired_leases = int((eff_queue or {}).get("expired_leases", 0))
+        pending_count = int((eff_queue or {}).get("pending_count", 0))
+        worker_stalled = oldest_pending > max_queue_age_seconds or expired_leases > 0
+        alert_worker_stall = {
+            "firing": worker_stalled,
+            "severity": "page",
+            "reason": (
+                f"Outbox worker stalled or queue aged (pending={pending_count}, "
+                f"oldest_pending_age={oldest_pending:.1f}s, expired_leases={expired_leases})."
+                if worker_stalled
+                else f"Outbox queue healthy (pending={pending_count}, oldest_pending_age={oldest_pending:.1f}s)."
+            ),
+        }
+
+        # §14B Alert (3): self-healing controller reverted a platform action
+        revert_firing = bool(self._controller_reverts)
+        latest_revert = self._controller_reverts[-1] if revert_firing else None
+        alert_controller_revert = {
+            "firing": revert_firing,
+            "severity": "page",
+            "reason": (
+                f"Controller reverted platform action on {latest_revert['target']}: {latest_revert['reason']}"
+                if latest_revert is not None
+                else "No self-healing controller reverts detected."
+            ),
+        }
+
         return {
             "now_epoch": now_f,
             "objective": eff_objective,
@@ -541,10 +614,13 @@ class PlatformTelemetryMonitor:
             "heartbeat_age_seconds": heartbeat_age,
             "breakers": breaker_snapshots,
             "dependencies": dependency_summary,
+            "outbox_queue": eff_queue,
             "alerts": {
                 "platform_telemetry_stale_or_degraded": alert_stale_or_degraded,
                 "platform_slo_burn_high": alert_burn_high,
                 "platform_dead_man_switch": alert_dead_man,
+                "worker_stalled_or_queue_aged": alert_worker_stall,
+                "controller_reverted_action": alert_controller_revert,
             },
         }
 
@@ -555,6 +631,7 @@ class PlatformTelemetryMonitor:
         objective: float | None = None,
         max_silence_seconds: float | None = None,
         collector_outage_seconds: float | None = None,
+        queue_stats: dict[str, Any] | None = None,
     ) -> str:
         report = self.evaluate_platform_slo(
             now_epoch,
@@ -563,6 +640,7 @@ class PlatformTelemetryMonitor:
             collector_outage_seconds=(
                 self._last_collector_outage_seconds if collector_outage_seconds is None else collector_outage_seconds
             ),
+            queue_stats=queue_stats,
         )
         lines: list[str] = [
             "# HELP cha_bagan_stage_requests_total Total CHA-BAGAN pipeline stage executions.",
@@ -606,6 +684,8 @@ class PlatformTelemetryMonitor:
             "platform_telemetry_stale_or_degraded",
             "platform_slo_burn_high",
             "platform_dead_man_switch",
+            "worker_stalled_or_queue_aged",
+            "controller_reverted_action",
         ):
             firing_val = 1 if report["alerts"][alert_name]["firing"] else 0
             lines.append(f'cha_bagan_alert_firing{{alert="{alert_name}"}} {firing_val}')

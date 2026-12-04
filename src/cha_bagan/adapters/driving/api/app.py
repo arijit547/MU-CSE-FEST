@@ -179,6 +179,8 @@ def build_http(commands: IncidentCommand, web_dir: Path) -> FastAPI:
         result = commands.act(incident_id, body.model_dump())
         if "error" in result:
             response.status_code = 409
+        elif result.get("queued") and not result.get("replayed"):
+            response.status_code = 202
         return result
 
     @app.post("/incidents/{incident_id}/verification", dependencies=auth_dep)
@@ -237,6 +239,10 @@ def build_http(commands: IncidentCommand, web_dir: Path) -> FastAPI:
     @app.get("/platform/observability")
     def platform_observability():
         return commands.platform_observability()
+
+    @app.get("/telemetry/live", dependencies=auth_dep)
+    def live_telemetry(service: str = "payments-api", start: float = 0.0, end: float = 300.0, incident_id: str | None = None):
+        return commands.query_live_telemetry(service, start, end, incident_id=incident_id)
 
     @app.get("/metrics", include_in_schema=False)
     def prometheus_metrics():

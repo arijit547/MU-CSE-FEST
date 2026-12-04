@@ -4,7 +4,7 @@ from datetime import datetime
 from cha_bagan.domain.ports import Clock
 
 
-def safety_decision(cause: dict, policy: dict, clock: Clock) -> dict:
+def safety_decision(cause: dict, policy: dict, clock: Clock, remediation_mode: str = "simulated") -> dict:
     if cause["status"] != "ATTRIBUTED":
         return {"reason": "Evidence does not support an executable proposal.", "refusing_guard": "evidence_required",
                 "approval_guards": [], "requires_approval": False}
@@ -23,7 +23,7 @@ def safety_decision(cause: dict, policy: dict, clock: Clock) -> dict:
         guards.append("human_recency")
         author = change.get("author") or "unknown-actor"
         reasons.append(f"{author} committed the change {age / 60:g} min before this decision "
-                       f"(approval required within {recency / 60:g} min).")
+                    f"(approval required within {recency / 60:g} min).")
     identifier = change.get("change_record_id")
     pattern = policy["emergency_pattern"]
     raw_message = change.get("message")
@@ -32,14 +32,27 @@ def safety_decision(cause: dict, policy: dict, clock: Clock) -> dict:
         guards.append("emergency_record")
         reasons.append(f"Emergency change record {identifier} requires human approval.")
 
-    for blocked, guard, reason in (
-        (change.get("self_heal"), "self_heal_ownership",
-         f"{change.get('controller') or 'The owning controller'} will revert this out-of-band action."),
-        (change.get("sync_in_progress"), "sync_window", "An active sync controls this target."),
-    ):
-        if blocked:
-            return {"reason": " ".join([*reasons, reason]), "refusing_guard": guard,
-                    "approval_guards": guards, "requires_approval": False}
+    if change.get("self_heal"):
+        controller = change.get("controller") or "The owning controller"
+        if remediation_mode == "git_pr":
+            guards.append("self_heal_git_pr")
+            reasons.append(
+                f"{controller} owns this resource with self-heal enabled; out-of-band patches are blocked, "
+                "so remediation must proceed through an approved Git PR Saga."
+            )
+        else:
+            return {
+                "reason": " ".join([*reasons, f"{controller} will revert this out-of-band action."]),
+                "refusing_guard": "self_heal_ownership",
+                "approval_guards": guards, "requires_approval": False,
+            }
+
+    if change.get("sync_in_progress"):
+        return {
+            "reason": " ".join([*reasons, "An active sync controls this target."]),
+            "refusing_guard": "sync_window",
+            "approval_guards": guards, "requires_approval": False,
+        }
     if not reasons:
         reasons.append("Operator approval is required by the simulated rollback policy.")
     return {"reason": " ".join(reasons), "refusing_guard": None,
@@ -49,7 +62,9 @@ def safety_decision(cause: dict, policy: dict, clock: Clock) -> dict:
 def propose(cause: dict, decision: dict, impact: dict) -> dict | None:
     if cause["status"] != "ATTRIBUTED":
         return None
-    target = "/".join(value for value in (cause["object_kind"], cause.get("namespace"), cause["object_name"]) if value)
+    obj_kind = cause.get("object_kind") or "Resource"
+    obj_name = cause.get("object_name") or "unknown"
+    target = "/".join(value for value in (obj_kind, cause.get("namespace"), obj_name) if value)
     cause_type = cause.get("cause_type", "mesh_config")
     action_type = "rollback_mesh_config"
     if cause_type == "replica_fault":
@@ -106,9 +121,11 @@ def propose(cause: dict, decision: dict, impact: dict) -> dict | None:
         if cause_type == "gray_failure"
         else impact["routes"]
     )
+    requires_git_pr = "self_heal_git_pr" in (decision.get("approval_guards") or ())
     return {
         "target": target, "revision": cause.get("revision") or "none",
         "action_type": action_type, "idempotency_class": "idempotent", "reversible": True,
+        "requires_git_pr": requires_git_pr,
         "reversibility": "Reversible by restoring the captured pre-action field values with a new approved plan.",
         "blast_radius": {
             "target": target, "caller": cause.get("caller") or "gateway-edge",

@@ -10,7 +10,7 @@ L3_ALLOWLISTED_ACTIONS: frozenset[str] = frozenset(
     {"retry_with_backoff", "refresh", "circuit_break_route"}
 )
 _L3_BLOCKING_APPROVAL_GUARDS: frozenset[str] = frozenset(
-    {"human_recency", "emergency_record"}
+    {"human_recency", "emergency_record", "self_heal_git_pr"}
 )
 
 ALLOWED_TOOLS: dict[str, dict[str, Any]] = {

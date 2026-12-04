@@ -262,7 +262,10 @@ def test_evaluate_merchant_sli_catches_100pct_failing_merchant_inside_healthy_ag
     ]
     edge_res = evaluate_merchant_sli(_bundle([], metrics=edge_metrics), config)
     assert edge_res["breaching_merchants"] == []
-    assert edge_res["merchants"]["M-ZERO"] == {"count": 0, "errors": 0, "error_rate": None, "availability": None, "breached": False}
+    assert edge_res["merchants"]["M-ZERO"] == {
+        "count": 0, "errors": None, "error_rate": None, "availability": None,
+        "breached": False, "status": "INCOMPLETE_METRICS",
+    }
     assert "M-CAN" not in edge_res["merchants"]
 
 

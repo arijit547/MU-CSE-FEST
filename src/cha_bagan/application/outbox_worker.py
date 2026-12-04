@@ -3,41 +3,14 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Callable
-from typing import Any, Protocol
+from typing import Any
+
+from cha_bagan.domain.ports import OutboxPort
 
 logger = logging.getLogger(__name__)
 
 _BLOCKED_PRE_CHECK_STATUSES = frozenset({"BLOCKED", "FAILED"})
 _FAILED_RECEIPT_STATUSES = frozenset({"FAILED", "COMPENSATED", "COMPENSATION_FAILED"})
-
-
-class OutboxPort(Protocol):
-    """Minimal persistence port required by OutboxWorker (hexagonal boundary)."""
-
-    def claim_next(
-        self,
-        worker_id: str,
-        lease_seconds: float = 30.0,
-        now: float | None = None,
-    ) -> dict[str, Any] | None: ...
-
-    def complete(
-        self,
-        job_id: int,
-        fence_token: int,
-        receipt: dict[str, Any],
-        now: float | None = None,
-    ) -> bool: ...
-
-    def fail(
-        self,
-        job_id: int,
-        fence_token: int,
-        error: str,
-        *,
-        retryable: bool = False,
-        now: float | None = None,
-    ) -> bool: ...
 
 
 def _evaluate_pre_check(outcome: Any) -> tuple[bool, str | None]:
@@ -164,9 +137,12 @@ class OutboxWorker:
             result.update(extra)
         return result
 
-    def process_once(self, now: float | None = None) -> dict[str, Any] | None:
+    def process_once(self, now: float | None = None, *, job_id: int | None = None) -> dict[str, Any] | None:
         claim_ts = time.time() if now is None else float(now)
-        job = self.outbox.claim_next(self.worker_id, self.lease_seconds, now=claim_ts)
+        if job_id is not None:
+            job = self.outbox.claim_next(self.worker_id, self.lease_seconds, now=claim_ts, job_id=job_id)
+        else:
+            job = self.outbox.claim_next(self.worker_id, self.lease_seconds, now=claim_ts)
         if job is None:
             return None
 

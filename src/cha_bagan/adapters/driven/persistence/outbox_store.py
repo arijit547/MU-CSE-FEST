@@ -65,38 +65,45 @@ class OutboxStore:
     def __init__(self, path: Path | str) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.connection() as connection:
-            connection.execute("PRAGMA journal_mode = WAL")
-            connection.executescript("""
-                CREATE TABLE IF NOT EXISTS outbox_jobs (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    incident_id TEXT NOT NULL,
-                    idempotency_key TEXT NOT NULL,
-                    payload_hash TEXT NOT NULL,
-                    payload_json TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    fence_token INTEGER NOT NULL DEFAULT 0,
-                    worker_id TEXT,
-                    attempts INTEGER NOT NULL DEFAULT 0,
-                    lease_until REAL,
-                    receipt_json TEXT,
-                    error TEXT,
-                    created_at REAL NOT NULL,
-                    updated_at REAL NOT NULL,
-                    UNIQUE(incident_id, idempotency_key)
-                );
-                CREATE INDEX IF NOT EXISTS idx_outbox_jobs_claimable
-                    ON outbox_jobs(status, lease_until, id);
-                CREATE TABLE IF NOT EXISTS action_receipts (
-                    incident_id TEXT NOT NULL,
-                    idempotency_key TEXT NOT NULL,
-                    payload_hash TEXT NOT NULL,
-                    fence_token INTEGER NOT NULL,
-                    receipt_json TEXT NOT NULL,
-                    created_at REAL NOT NULL,
-                    PRIMARY KEY(incident_id, idempotency_key)
-                );
-            """)
+        for attempt in range(5):
+            try:
+                with self.connection() as connection:
+                    connection.execute("PRAGMA journal_mode = WAL")
+                    connection.executescript("""
+                        CREATE TABLE IF NOT EXISTS outbox_jobs (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            incident_id TEXT NOT NULL,
+                            idempotency_key TEXT NOT NULL,
+                            payload_hash TEXT NOT NULL,
+                            payload_json TEXT NOT NULL,
+                            status TEXT NOT NULL,
+                            fence_token INTEGER NOT NULL DEFAULT 0,
+                            worker_id TEXT,
+                            attempts INTEGER NOT NULL DEFAULT 0,
+                            lease_until REAL,
+                            receipt_json TEXT,
+                            error TEXT,
+                            created_at REAL NOT NULL,
+                            updated_at REAL NOT NULL,
+                            UNIQUE(incident_id, idempotency_key)
+                        );
+                        CREATE INDEX IF NOT EXISTS idx_outbox_jobs_claimable
+                            ON outbox_jobs(status, lease_until, id);
+                        CREATE TABLE IF NOT EXISTS action_receipts (
+                            incident_id TEXT NOT NULL,
+                            idempotency_key TEXT NOT NULL,
+                            payload_hash TEXT NOT NULL,
+                            fence_token INTEGER NOT NULL,
+                            receipt_json TEXT NOT NULL,
+                            created_at REAL NOT NULL,
+                            PRIMARY KEY(incident_id, idempotency_key)
+                        );
+                    """)
+                break
+            except sqlite3.OperationalError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
 
     @contextmanager
     def connection(self, write: bool = False) -> Iterator[sqlite3.Connection]:
@@ -171,6 +178,8 @@ class OutboxStore:
         worker_id: str,
         lease_seconds: float = 30.0,
         now: float | None = None,
+        *,
+        job_id: int | None = None,
     ) -> dict[str, Any] | None:
         lease = float(lease_seconds)
         if not math.isfinite(lease) or lease < 0:
@@ -196,25 +205,44 @@ class OutboxStore:
                 (ts, ts, _MAX_ATTEMPTS),
             )
 
-            candidate = connection.execute(
-                """
-                SELECT id FROM outbox_jobs
-                WHERE status = 'PENDING'
-                   OR (
-                       status = 'CLAIMED'
-                       AND lease_until IS NOT NULL
-                       AND lease_until <= ?
-                       AND attempts < ?
-                   )
-                ORDER BY id ASC
-                LIMIT 1
-                """,
-                (ts, _MAX_ATTEMPTS),
-            ).fetchone()
+            if job_id is not None:
+                candidate = connection.execute(
+                    """
+                    SELECT id FROM outbox_jobs
+                    WHERE id = ?
+                      AND (
+                          status = 'PENDING'
+                          OR (
+                              status = 'CLAIMED'
+                              AND lease_until IS NOT NULL
+                              AND lease_until <= ?
+                              AND attempts < ?
+                          )
+                      )
+                    LIMIT 1
+                    """,
+                    (job_id, ts, _MAX_ATTEMPTS),
+                ).fetchone()
+            else:
+                candidate = connection.execute(
+                    """
+                    SELECT id FROM outbox_jobs
+                    WHERE status = 'PENDING'
+                       OR (
+                           status = 'CLAIMED'
+                           AND lease_until IS NOT NULL
+                           AND lease_until <= ?
+                           AND attempts < ?
+                       )
+                    ORDER BY id ASC
+                    LIMIT 1
+                    """,
+                    (ts, _MAX_ATTEMPTS),
+                ).fetchone()
             if candidate is None:
                 return None
 
-            job_id = candidate["id"]
+            claimed_job_id = candidate["id"]
             updated = connection.execute(
                 """
                 UPDATE outbox_jobs
@@ -235,14 +263,14 @@ class OutboxStore:
                       )
                   )
                 """,
-                (worker_id, lease_until, ts, job_id, ts, _MAX_ATTEMPTS),
+                (worker_id, lease_until, ts, claimed_job_id, ts, _MAX_ATTEMPTS),
             )
             if updated.rowcount != 1:
                 return None
 
             row = connection.execute(
                 "SELECT * FROM outbox_jobs WHERE id = ?",
-                (job_id,),
+                (claimed_job_id,),
             ).fetchone()
             return _row_to_job(row) if row is not None else None
 
@@ -354,3 +382,52 @@ class OutboxStore:
                 (job_id,),
             ).fetchone()
             return _row_to_job(row) if row is not None else None
+
+    def is_fence_active(self, job_id: int, fence_token: int) -> bool:
+        with self.connection() as connection:
+            row = connection.execute(
+                "SELECT status, fence_token FROM outbox_jobs WHERE id = ?",
+                (job_id,),
+            ).fetchone()
+            return row is not None and row["status"] == "CLAIMED" and row["fence_token"] == fence_token
+
+    def list_jobs(self, incident_id: str | None = None) -> list[dict[str, Any]]:
+        with self.connection() as connection:
+            if incident_id is not None:
+                rows = connection.execute(
+                    "SELECT * FROM outbox_jobs WHERE incident_id = ? ORDER BY id ASC",
+                    (incident_id,),
+                ).fetchall()
+            else:
+                rows = connection.execute("SELECT * FROM outbox_jobs ORDER BY id ASC").fetchall()
+            return [_row_to_job(row) for row in rows]
+
+    def queue_stats(self, now: float | None = None) -> dict[str, Any]:
+        ts = _timestamp(now)
+        with self.connection() as connection:
+            rows = connection.execute(
+                "SELECT status, created_at, updated_at, lease_until FROM outbox_jobs"
+            ).fetchall()
+        counts = {"PENDING": 0, "CLAIMED": 0, "COMPLETED": 0, "FAILED": 0}
+        oldest_pending_age = 0.0
+        oldest_claimed_age = 0.0
+        expired_leases = 0
+        for row in rows:
+            status = row["status"]
+            if status in counts:
+                counts[status] += 1
+            if status == "PENDING":
+                oldest_pending_age = max(oldest_pending_age, max(0.0, ts - float(row["created_at"])))
+            elif status == "CLAIMED":
+                oldest_claimed_age = max(oldest_claimed_age, max(0.0, ts - float(row["updated_at"])))
+                if row["lease_until"] is not None and float(row["lease_until"]) <= ts:
+                    expired_leases += 1
+        return {
+            "pending_count": counts["PENDING"],
+            "claimed_count": counts["CLAIMED"],
+            "completed_count": counts["COMPLETED"],
+            "failed_count": counts["FAILED"],
+            "oldest_pending_age_seconds": oldest_pending_age,
+            "oldest_claimed_age_seconds": oldest_claimed_age,
+            "expired_leases": expired_leases,
+        }

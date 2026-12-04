@@ -6,6 +6,7 @@ from pathlib import Path
 import uvicorn
 
 from cha_bagan.adapters.driven.clock.clock import FixedClock
+from cha_bagan.adapters.driven.notification.in_app import InAppNotifier
 from cha_bagan.adapters.driven.persistence.outbox_store import OutboxStore
 from cha_bagan.adapters.driven.persistence.sqlite_store import SQLiteAuditStore
 from cha_bagan.adapters.driven.reasoning.fault_reasoning import FaultReasoningAdapter
@@ -17,6 +18,12 @@ from cha_bagan.adapters.driven.reasoning.rules_reasoning import RulesReasoningAd
 from cha_bagan.adapters.driven.remediation.git_pr_remediation import GitPRRemediation
 from cha_bagan.adapters.driven.remediation.simulated_cluster import SimulatedCluster
 from cha_bagan.adapters.driven.telemetry.fixture_catalog import FixtureCatalog
+from cha_bagan.adapters.driven.telemetry.live_query_adapters import (
+    LiveTelemetryCorrelator,
+    LokiLogsAdapter,
+    PrometheusMetricsAdapter,
+    TempoTracesAdapter,
+)
 from cha_bagan.adapters.driven.telemetry.seed import SEED, seed_datasets
 from cha_bagan.adapters.driving.api.app import build_http
 from cha_bagan.application.incident_service import IncidentService
@@ -55,6 +62,19 @@ def _build_remediation(mode: str):
     raise ValueError(f"Unsupported remediation adapter: {mode}")
 
 
+def _build_live_telemetry(mode: str):
+    if mode != "live":
+        return None
+    prom_url = os.environ.get("CHA_BAGAN_PROMETHEUS_URL", "http://127.0.0.1:9090")
+    loki_url = os.environ.get("CHA_BAGAN_LOKI_URL", "http://127.0.0.1:3100")
+    tempo_url = os.environ.get("CHA_BAGAN_TEMPO_URL", "http://127.0.0.1:3200")
+    return LiveTelemetryCorrelator(
+        PrometheusMetricsAdapter(prom_url),
+        LokiLogsAdapter(loki_url),
+        TempoTracesAdapter(tempo_url),
+    )
+
+
 def build_service(
     data_dir: Path | None = None,
     db_path: Path | None = None,
@@ -80,15 +100,22 @@ def build_service(
     config["fixtures"]["recovery_dataset_override"] = override
     config["fixtures"]["recovery_dataset"] = override or config["fixtures"]["recovery_dataset"]
     store = SQLiteAuditStore(database)
+    outbox = OutboxStore(database)
+    dispatch_mode = os.environ.get("CHA_BAGAN_DISPATCH_MODE") or config["adapters"].get("dispatch_mode", "sync")
+    telemetry_mode = os.environ.get("CHA_BAGAN_TELEMETRY_MODE") or config["adapters"].get("telemetry", "fixture")
     fixtures = FixtureCatalog(data)
     reasoning = _build_reasoning(reasoning_mode, data)
     remediation = _build_remediation(remediation_mode)
+    live_telemetry = _build_live_telemetry(telemetry_mode)
+    notifier = InAppNotifier()
     fault_reasoning = FaultReasoningAdapter(data / "agentic" / "llm-faults.json", fallback=RulesReasoningAdapter())
     monitor = PlatformTelemetryMonitor()
     return (
         IncidentService(
             fixtures, store, remediation, FixedClock, config,
             reasoning=reasoning, fault_reasoning=fault_reasoning, monitor=monitor,
+            outbox=outbox, dispatch_mode=dispatch_mode,
+            live_telemetry=live_telemetry, notifier=notifier,
         ),
         store,
         fixtures,
@@ -130,9 +157,17 @@ def main() -> None:
 
         outbox = OutboxStore(store.path)
 
-        def pre_check(_job: dict) -> tuple[bool, str | None]:
+        def pre_check(job: dict) -> tuple[bool, str | None]:
             state = service.get_control_state()
-            return (False, "KILL_SWITCH_ACTIVE") if state["kill_switch_active"] else (True, None)
+            if state["kill_switch_active"]:
+                return False, "KILL_SWITCH_ACTIVE"
+            try:
+                inc = store.get(job["incident_id"])
+            except NotFoundError:
+                return False, "INCIDENT_NOT_FOUND"
+            if inc.get("taken_over"):
+                return False, "OPERATOR_TAKEOVER_ACTIVE"
+            return True, None
 
         def reconcile_target(job: dict) -> dict | None:
             try:
@@ -143,13 +178,12 @@ def main() -> None:
             if not prior:
                 return None
             outcome = prior.get("outcome")
-            if isinstance(outcome, dict) and "error" not in outcome:
+            if isinstance(outcome, dict) and "error" not in outcome and not outcome.get("queued"):
                 return {**outcome, "reconciled": True}
             return None
 
         def execute(job: dict, *, fence_token: int) -> dict:
-            req = {**job["payload"], "idempotency_key": job["idempotency_key"]}
-            result = service.act(job["incident_id"], req)
+            result = service.execute_outbox_job(job, fence_token=fence_token)
             if isinstance(result, dict) and "error" in result:
                 raise CommandError(result["error"], str(result.get("message") or result["error"]))
             return {**result, "fence_token": fence_token}

@@ -18,12 +18,12 @@ services:
     restart: unless-stopped
 
   api-1:
-    image: ghcr.io/astral-sh/uv:python3.14-bookworm-slim
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: cha-bagan-ops:ha-local
     working_dir: /app
     command:
-      - uv
-      - run
-      - --locked
       - uvicorn
       - --factory
       - cha_bagan.composition.container:build_app
@@ -34,8 +34,8 @@ services:
     environment:
       CHA_BAGAN_DB: /var/lib/cha-bagan/ops.sqlite
       CHA_BAGAN_REASONING_ADAPTER: rules
+      CHA_BAGAN_DISPATCH_MODE: async
       CHA_BAGAN_INSTANCE_ID: api-1
-      UV_PROJECT_ENVIRONMENT: /tmp/cha-bagan-venv
     volumes:
       - ../src:/app/src:ro
       - ../config:/app/config:ro
@@ -62,12 +62,12 @@ services:
     restart: unless-stopped
 
   api-2:
-    image: ghcr.io/astral-sh/uv:python3.14-bookworm-slim
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: cha-bagan-ops:ha-local
     working_dir: /app
     command:
-      - uv
-      - run
-      - --locked
       - uvicorn
       - --factory
       - cha_bagan.composition.container:build_app
@@ -78,8 +78,8 @@ services:
     environment:
       CHA_BAGAN_DB: /var/lib/cha-bagan/ops.sqlite
       CHA_BAGAN_REASONING_ADAPTER: rules
+      CHA_BAGAN_DISPATCH_MODE: async
       CHA_BAGAN_INSTANCE_ID: api-2
-      UV_PROJECT_ENVIRONMENT: /tmp/cha-bagan-venv
     volumes:
       - ../src:/app/src:ro
       - ../config:/app/config:ro
@@ -106,19 +106,19 @@ services:
     restart: unless-stopped
 
   worker:
-    image: ghcr.io/astral-sh/uv:python3.14-bookworm-slim
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: cha-bagan-ops:ha-local
     working_dir: /app
     command:
-      - uv
-      - run
-      - --locked
       - cha-bagan
       - worker
     environment:
       CHA_BAGAN_DB: /var/lib/cha-bagan/ops.sqlite
       CHA_BAGAN_REASONING_ADAPTER: rules
+      CHA_BAGAN_DISPATCH_MODE: async
       CHA_BAGAN_INSTANCE_ID: worker-1
-      UV_PROJECT_ENVIRONMENT: /tmp/cha-bagan-venv
     volumes:
       - ../src:/app/src:ro
       - ../config:/app/config:ro
@@ -135,11 +135,9 @@ services:
       - "no-new-privileges:true"
     depends_on:
       - api-1
-      - api-2
     restart: unless-stopped
 
 networks:
-  default: {}
   backend:
     internal: true
 

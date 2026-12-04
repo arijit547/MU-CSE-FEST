@@ -72,7 +72,7 @@ export function SloPanel({ incident, report }: { incident: Incident; report: Slo
             return <span key={id}>
               {idx > 0 && " · "}<code>{id}</code>{" "}
               <strong>{stats ? `${percent(stats.error_rate)} error rate` : "breached"}</strong>
-              {stats ? ` (${count(stats.errors)}/${count(stats.count)})` : ""}
+              {stats ? ` (${stats.errors === null ? "—" : count(stats.errors)}/${count(stats.count)})` : ""}
             </span>;
           })}</p>
         </div>}

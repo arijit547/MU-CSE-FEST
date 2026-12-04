@@ -200,8 +200,13 @@ function App() {
         target: plan.target, revision: plan.revision, idempotency_key: `rollback-${incident_id}`,
       });
       await refresh(incident_id);
-      setNotice(receipt.replayed ? `Duplicate suppressed · original receipt ${receipt.receipt_id}` :
-        `Simulated action applied · receipt ${receipt.receipt_id}`);
+      if (receipt.replayed) {
+        setNotice(`Duplicate suppressed · original receipt ${receipt.receipt_id}`);
+      } else if (receipt.queued) {
+        setNotice(`Action queued in outbox (#${receipt.outbox_job_id ?? "?"}) · awaiting worker execution`);
+      } else {
+        setNotice(`Action applied · receipt ${receipt.receipt_id}`);
+      }
     });
   }
 
@@ -216,11 +221,27 @@ function App() {
     });
   }
 
-  const applied = events.some((event) => event.event_type === "action_applied");
+  const applied = events.some((event) => event.event_type === "action_applied" || event.event_type === "action_queued");
   const canEditPlan = Boolean(
     incident?.plan && !incident.approval && !["EXECUTING", "VERIFYING", "RESOLVED"].includes(incident.status),
   );
   const canTakeOver = Boolean(incident && incident.status !== "RESOLVED" && !incident.taken_over);
+  const l3AllowlistedActions = new Set(["retry_with_backoff", "refresh", "circuit_break_route"]);
+  const l3BlockingGuards = new Set(["human_recency", "emergency_record"]);
+  const canRunAtL3 = Boolean(
+    incident?.status === "AWAITING_APPROVAL"
+    && incident.plan
+    && !incident.taken_over
+    && control?.effective_autonomy === "L3"
+    && !control.kill_switch_active
+    && incident.safety_decision.refusing_guard === null
+    && incident.plan.idempotency_class === "idempotent"
+    && incident.plan.reversible === true
+    && Boolean(incident.plan.reversibility?.trim())
+    && l3AllowlistedActions.has(incident.plan.action_type ?? "")
+    && !incident.plan.requires_git_pr
+    && !incident.safety_decision.approval_guards.some((guard) => l3BlockingGuards.has(guard)),
+  );
   const reviewedCount = calibration ? calibration.confirmed_count + calibration.corrected_count : 0;
   const firingAlerts = platformObs
     ? (Array.isArray(platformObs.alerts) ? platformObs.alerts : Object.values(platformObs.alerts)).filter((a) => a.firing)
@@ -303,6 +324,7 @@ function App() {
         </form>
         <div className="pair review">
           <Attribution
+            key={incident.incident_id}
             incident={incident}
             actor={actor}
             onActorChange={setActor}
@@ -319,11 +341,17 @@ function App() {
                 <label>Demo operator name<input value={actor} onChange={(event) => setActor(event.target.value)} maxLength={128} /></label>}
               <div className="buttons">
                 {incident.status === "AWAITING_APPROVAL" && !incident.approval && <>
-                  <button disabled={busy || !actor.trim()} onClick={() => void operatorCommand("approvals", { decision: "approve" })}>Approve simulated rollback</button>
+                  <button disabled={busy || !actor.trim()} onClick={() => void operatorCommand("approvals", { decision: "approve" })}>Approve rollback</button>
                   <button className="secondary" disabled={busy || !actor.trim()} onClick={() => void operatorCommand("approvals", { decision: "reject" })}>Reject</button>
                 </>}
-                {incident.status === "AWAITING_APPROVAL" && incident.approval?.decision === "approve" &&
-                  <button disabled={busy} onClick={() => void runAction()}>Run simulated rollback</button>}
+                {incident.status === "AWAITING_APPROVAL" && (incident.approval?.decision === "approve" || canRunAtL3) &&
+                  <button disabled={busy} onClick={() => void runAction()}>
+                    {incident.approval?.decision === "approve" ? "Run approved action" : "Run L3 auto action"}
+                  </button>}
+                {incident.status === "EXECUTING" &&
+                  <button type="button" className="secondary" disabled={busy} onClick={() => void interact(async () => { await refresh(incident.incident_id); })}>
+                    Refresh worker status
+                  </button>}
                 {applied && <button className="secondary" disabled={busy} onClick={() => void runAction()}>Send duplicate request</button>}
                 {incident.status === "VERIFYING" && !incident.recovery &&
                   <button disabled={busy || !actor.trim()} onClick={() => void operatorCommand("verification")}>Verify observed recovery</button>}

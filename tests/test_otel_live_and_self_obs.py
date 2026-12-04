@@ -781,7 +781,9 @@ def test_platform_self_observability_alerts_fire_and_clear_and_render_prometheus
     monitor.record_heartbeat(1260.0)
     assert monitor.evaluate_platform_slo(1260.0, max_scrape_age_seconds=90.0)["alerts"]["platform_telemetry_stale_or_degraded"]["firing"] is False
 
-    # Alert 2: platform_slo_burn_high fires on error burst across all 4 burn tiers, then clears when healthy
+    # Alert 2: platform_slo_burn_high fires on sustained multi-window error burst across all 4 tiers, then clears when healthy
+    # Seed baseline span 72h earlier so all 4 burn windows have full observation horizon coverage
+    monitor.record_stage_span("correlate", 40.0, ok=True, attributes={"incident": "baseline"}, timestamp_epoch=1275.0 - 72 * 3600)
     for idx in range(20):
         monitor.record_stage_span("correlate", 180.0 + idx, ok=False, attributes={"incident": "inc-1"}, timestamp_epoch=1260.0)
     burn_firing = monitor.evaluate_platform_slo(1275.0, objective=0.99)
@@ -794,7 +796,7 @@ def test_platform_self_observability_alerts_fire_and_clear_and_render_prometheus
     lines = [line for line in prom_text.strip().splitlines() if line]
     for line in lines:
         assert _PROM_LINE_RE.match(line), f"Invalid Prometheus exposition line: {line!r}"
-    assert 'cha_bagan_stage_requests_total{stage="correlate"} 20' in prom_text
+    assert 'cha_bagan_stage_requests_total{stage="correlate"} 21' in prom_text
     assert 'cha_bagan_stage_errors_total{stage="correlate"} 20' in prom_text
     assert "cha_bagan_degraded_mode 0" in prom_text
     assert 'cha_bagan_alert_firing{alert="platform_telemetry_stale_or_degraded"} 0' in prom_text

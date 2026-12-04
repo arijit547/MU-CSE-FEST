@@ -1,6 +1,6 @@
 from collections.abc import Callable
 from datetime import datetime
-from typing import Protocol
+from typing import Any, Protocol
 
 from cha_bagan.domain.models import FixtureBundle
 
@@ -13,6 +13,88 @@ class FixtureSource(Protocol):
     def load(self, dataset_id: str) -> FixtureBundle: ...
     def list_scenarios(self, *, include_variants: bool = False) -> list[dict]: ...
     def recovery_for(self, dataset_id: str) -> str | None: ...
+
+
+class MetricsQuery(Protocol):
+    def query_instant(self, promql: str, at: float | None = None) -> list[dict[str, Any]]: ...
+    def query_range(self, promql: str, start: float, end: float, step: str = "60s") -> list[dict[str, Any]]: ...
+    def ping(self) -> bool: ...
+
+
+class LogQuery(Protocol):
+    def query_range(self, logql: str, start: float, end: float, limit: int = 100) -> list[dict[str, Any]]: ...
+    def ping(self) -> bool: ...
+
+
+class TraceQuery(Protocol):
+    def search_traces(self, traceql: str, start: float, end: float, limit: int = 20) -> list[dict[str, Any]]: ...
+    def get_trace(self, trace_id: str) -> dict[str, Any]: ...
+    def ping(self) -> bool: ...
+
+
+class ChangeEvent(Protocol):
+    def list_changes(self, dataset_id: str | None = None) -> list[dict[str, Any]]: ...
+
+
+class Notification(Protocol):
+    def publish(self, event_type: str, payload: dict[str, Any]) -> dict[str, Any]: ...
+    def list_alerts(self) -> list[dict[str, Any]]: ...
+
+
+class OutboxPort(Protocol):
+    def enqueue(
+        self,
+        incident_id: str,
+        idempotency_key: str,
+        payload: dict[str, Any],
+        now: float | None = None,
+    ) -> dict[str, Any]: ...
+
+    def claim_next(
+        self,
+        worker_id: str,
+        lease_seconds: float = 30.0,
+        now: float | None = None,
+        *,
+        job_id: int | None = None,
+    ) -> dict[str, Any] | None: ...
+
+    def complete(
+        self,
+        job_id: int,
+        fence_token: int,
+        receipt: dict[str, Any],
+        now: float | None = None,
+    ) -> bool: ...
+
+    def fail(
+        self,
+        job_id: int,
+        fence_token: int,
+        error: str,
+        *,
+        retryable: bool = False,
+        now: float | None = None,
+    ) -> bool: ...
+
+    def get_receipt(self, incident_id: str, idempotency_key: str) -> dict[str, Any] | None: ...
+    def is_fence_active(self, job_id: int, fence_token: int) -> bool: ...
+    def queue_stats(self, now: float | None = None) -> dict[str, Any]: ...
+
+
+class LiveTelemetryPort(Protocol):
+    def correlate(
+        self,
+        *,
+        promql: str,
+        exemplar_promql: str | None = None,
+        logql: str,
+        traceql: str,
+        start: float,
+        end: float,
+        step: str = "60s",
+        incident_id: str | None = None,
+    ) -> dict[str, Any]: ...
 
 
 class AuditStore(Protocol):
@@ -66,4 +148,5 @@ class IncidentCommand(Protocol):
     def platform_observability(self) -> dict: ...
     def prometheus_metrics(self) -> str: ...
     def remediation_mode(self) -> str: ...
+    def query_live_telemetry(self, service: str, start: float, end: float, incident_id: str | None = None) -> dict: ...
     def health(self) -> bool: ...

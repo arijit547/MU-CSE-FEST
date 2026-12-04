@@ -890,6 +890,15 @@ def _correlate_non_git_change(
         [lg for lg in bundle.records.get("log", []) if type(lg.get("http_status")) is int and lg["http_status"] >= 400],
         key=lambda lg: (str(lg.get("timestamp", "")), str(lg.get("id", ""))),
     )
+    positive_metrics = [
+        metric for metric in bundle.records.get("metric", []) if _positive_number(metric.get("value"))
+    ]
+    error_traces = [
+        span for span in bundle.records.get("trace", []) if span.get("status_code") == "ERROR"
+    ]
+    # R2 / §13: refuse automatic attribution without concrete telemetry signals beyond raw requests.
+    if not error_traces or not (error_logs or positive_metrics):
+        return None
     caller = error_logs[0].get("service") if error_logs else (min(failing_services) if failing_services else None)
     callee = (
         top_change.get("service")
@@ -900,12 +909,10 @@ def _correlate_non_git_change(
 
     refs: list[dict | None] = [_reference("change", item[7]) for item in evaluated if item[0]]
     refs.extend(_reference("log", lg) for lg in error_logs)
-    for metric in bundle.records.get("metric", []):
-        if _positive_number(metric.get("value")):
-            refs.append(_reference("metric", metric))
-    for span in bundle.records.get("trace", []):
-        if span.get("status_code") == "ERROR":
-            refs.append(_reference("trace", span))
+    for metric in positive_metrics:
+        refs.append(_reference("metric", metric))
+    for span in error_traces:
+        refs.append(_reference("trace", span))
 
     timeline = {
         key: datetime.fromisoformat(top_change[key]).astimezone(UTC).isoformat()
@@ -1097,14 +1104,25 @@ def _correlate_multi_candidate(
             and 0 < row["current_value"] < row["previous_value"]
             and _valid_pool_change_timeline(row, onset)
         ]
-        pool_fields = {row["field"] for row in pool_rows}
-        matched = len(pool_rows) == 2 and pool_fields == {CONNECTION_LIMIT, PENDING_LIMIT}
+        by_object: dict[tuple[str | None, str], list[dict]] = defaultdict(list)
+        for row in pool_rows:
+            by_object[(row.get("namespace"), str(row["object_name"]))].append(row)
+        matching_objects = [
+            obj_rows
+            for _obj_key, obj_rows in sorted(
+                by_object.items(), key=lambda pair: (str(pair[0][0] or ""), pair[0][1]),
+            )
+            if len(obj_rows) == 2 and {r["field"] for r in obj_rows} == {CONNECTION_LIMIT, PENDING_LIMIT}
+        ]
+        matched = len(matching_objects) == 1
         rep = raw_rows[0]
         if matched:
-            sorted_pool = sorted(pool_rows, key=lambda item: item["field"], reverse=True)
+            matched_rows = matching_objects[0]
+            sorted_pool = sorted(matched_rows, key=lambda item: item["field"], reverse=True)
+            rep = sorted_pool[0]
             pool_winners.append((sha, sorted_pool, raw_rows))
             reason = (
-                f"DestinationRule/{pool_rows[0]['object_name']} lowered both maxConnections and http1MaxPendingRequests "
+                f"DestinationRule/{sorted_pool[0]['object_name']} lowered both maxConnections and http1MaxPendingRequests "
                 f"for {callee} prior to onset, matching 503 UO + overflow metrics + orphan CLIENT span."
             )
         elif _is_app_deploy(rep):

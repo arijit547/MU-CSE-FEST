@@ -75,7 +75,10 @@ export type LatencySli = {
 };
 export type MerchantSli = {
   breaching_merchants: string[];
-  merchants: Record<string, { count: number; errors: number; error_rate: number | null; availability: number | null; breached: boolean }>;
+  merchants: Record<string, {
+    count: number; errors: number | null; error_rate: number | null;
+    availability: number | null; breached: boolean; status?: string;
+  }>;
 };
 export type ScrapeGap = {
   has_gap: boolean;
@@ -164,7 +167,8 @@ export type Incident = Slo & {
   input_guardrail_flags: InputGuardrailFlag[];
   safety_decision: { reason: string; refusing_guard: string | null; approval_guards: string[] };
   plan: null | {
-    target: string; revision: string; action_type?: string; idempotency_class: string; reversibility: string;
+    target: string; revision: string; action_type?: string; idempotency_class: string;
+    reversible?: boolean; reversibility: string; requires_git_pr?: boolean;
     blast_radius: { caller: string; callee: string; routes: Record<string, number> };
     requires_approval: boolean; steps: { level: string; description: string }[];
     edited_by?: string; edited_role?: string; edit_rationale?: string; edited_at?: string;
@@ -184,7 +188,14 @@ export type Event = {
   sequence: number; event_type: string; actor: string; timestamp: string; details: { receipt_id?: string };
 };
 export type Dataset = { id: string; title: string };
-export type Receipt = { receipt_id: string; replayed: boolean };
+export type Receipt = {
+  receipt_id: string;
+  replayed: boolean;
+  queued?: boolean;
+  outbox_job_id?: number;
+  fence_token?: number;
+  status?: string;
+};
 export type PlatformAlert = { name: string; firing: boolean; reason: string };
 export type PlatformObservability = {
   availability: number | null;

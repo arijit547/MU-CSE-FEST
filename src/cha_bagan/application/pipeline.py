@@ -54,6 +54,7 @@ def collect_incident(
     corrections: list[dict] | None = None,
     autonomy_level: str = "L2",
     kill_switch_active: bool = False,
+    remediation_mode: str = "simulated",
 ) -> tuple[dict, list[dict]]:
     provenance = bundle.provenance
     identity = ":".join(provenance[key] for key in ("source_profile", "dataset_id", "sha256"))
@@ -75,13 +76,63 @@ def collect_incident(
     if "signal_classifications" not in cause and signals:
         cause = {**cause, "signal_classifications": signals}
 
+    # R14: Match and apply prior operator attribution corrections on already-attributed incidents
+    # (never bypass the evidence_required guard on NEEDS_REVIEW blind-spot incidents, and scope to dataset_id).
+    matched_corrections: list[dict] = []
+    reused_correction_info: dict | None = None
+    if cause.get("status") == "ATTRIBUTED":
+        for corr in corrections or ():
+            if not isinstance(corr, dict) or corr.get("kind") == "plan_edit":
+                continue
+            before_cause = corr.get("before")
+            after_cause = corr.get("after")
+            if not isinstance(before_cause, dict) or not isinstance(after_cause, dict):
+                continue
+            if corr.get("dataset_id") != provenance["dataset_id"]:
+                continue
+            changed = any(
+                after_cause.get(k) != before_cause.get(k)
+                for k in ("object_kind", "object_name", "namespace", "fields", "revision", "file")
+            )
+            if changed:
+                matched_corrections.append(corr)
+
+    if matched_corrections:
+        latest = matched_corrections[0]
+        before_target = "/".join(
+            str(v) for v in (cause.get("object_kind"), cause.get("namespace"), cause.get("object_name")) if v
+        )
+        after_cause = latest["after"]
+        updated_cause = {**cause}
+        for key in ("object_kind", "object_name", "namespace", "revision", "file"):
+            if after_cause.get(key):
+                updated_cause[key] = after_cause[key]
+        if after_cause.get("fields"):
+            updated_cause["fields"] = after_cause["fields"]
+        updated_cause.setdefault("object_kind", "Resource")
+        updated_cause.setdefault("object_name", updated_cause["object_kind"])
+        after_target = "/".join(
+            str(v)
+            for v in (updated_cause.get("object_kind"), updated_cause.get("namespace"), updated_cause.get("object_name"))
+            if v
+        )
+        updated_cause["reused_correction"] = {
+            "source_incident_id": latest.get("incident_id"),
+            "actor": latest.get("actor"),
+            "rationale": latest.get("rationale"),
+            "before_target": before_target,
+            "after_target": after_target,
+        }
+        cause = updated_cause
+        reused_correction_info = updated_cause["reused_correction"]
+
     reasoning_report = (
-        reasoning.analyze(bundle, cause, result, corrections or [])
+        reasoning.analyze(bundle, cause, result, matched_corrections)
         if reasoning is not None else None
     )
     impact = result["impact"]
     severity, severity_reason = classify_severity(result, cause)
-    decision = safety_decision(cause, policy, clock)
+    decision = safety_decision(cause, policy, clock, remediation_mode=remediation_mode)
     plan = propose(cause, decision, impact)
 
     trajectory = [
@@ -145,7 +196,7 @@ def collect_incident(
         "autonomy_level": eff_autonomy, "kill_switch_active": kill_switch_active,
         "taken_over": False, "takeover": None, "trajectory": trajectory,
         "approval": None, "recovery": None, "closure": None,
-        "updated_at": clock.now().isoformat(), "remediation_mode": "simulated",
+        "updated_at": clock.now().isoformat(), "remediation_mode": remediation_mode,
         "_evidence": bundle.records, "_receipts": {}, "_slo_config": slo,
         "_target": {"revision": plan["revision"], "fields": {field["path"]: field["expected"] for field in plan["diff"]}}
         if plan else None,
@@ -155,6 +206,8 @@ def collect_incident(
     if injection_flags:
         record(incident, events, "prompt_injection_detected", findings=injection_flags)
     transition(incident, events, "ATTRIBUTING", "attribution_started")
+    if reused_correction_info is not None:
+        record(incident, events, "correction_reused", **reused_correction_info)
     if reasoning_report is not None:
         record(
             incident, events, "reasoning_completed",

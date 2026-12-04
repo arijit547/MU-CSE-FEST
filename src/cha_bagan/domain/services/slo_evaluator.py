@@ -137,7 +137,20 @@ def evaluate(bundle: FixtureBundle, config: dict) -> dict:
         item["availability_delta_without_rule"] = fallback - current if fallback is not None and current is not None else None
 
     projected_budget = round(config["expected_requests_per_second"] * config["budget_days"] * 86400 * allowed_error)
+    budget_seconds = int(config["budget_days"] * 86400)
+    budget_covered = sum(0 < offset <= budget_seconds for offset in traffic)
+    actual_eligible = sum(count for offset, count in edge.items() if 0 < offset <= budget_seconds)
     observed = sum(failures.values())
+    if is_edge_service and budget_seconds > 0 and budget_covered >= budget_seconds and actual_eligible > 0:
+        budget_basis = "actual"
+        budget_allowed: int | float = actual_eligible * allowed_error
+        remaining_budget: int | float = max(0.0, budget_allowed - observed)
+        consumed_fraction = observed / budget_allowed if budget_allowed else None
+    else:
+        budget_basis = "projected"
+        budget_allowed = projected_budget
+        remaining_budget = max(0, projected_budget - observed)
+        consumed_fraction = observed / projected_budget if projected_budget else None
     canary_total = sum(count for (flags, _), count in groups.items() if "canary" in flags)
     canary_errors = sum(count for (flags, failed), count in groups.items() if "canary" in flags and failed)
     shed_count = sum(count for (flags, _), count in groups.items() if "mesh_rejected" in flags)
@@ -158,9 +171,11 @@ def evaluate(bundle: FixtureBundle, config: dict) -> dict:
         "burn": tiers,
         "budget": {
             "days": config["budget_days"], "assumed_requests_per_second": config["expected_requests_per_second"],
+            "budget_basis": budget_basis, "actual_eligible_requests": actual_eligible,
+            "failed_requests_allowed": budget_allowed,
             "projected_failed_requests_allowed": projected_budget, "observed_failures": observed,
-            "remaining_after_observed_failures": max(0, projected_budget - observed),
-            "observed_consumed_fraction": observed / projected_budget if projected_budget else None,
+            "remaining_after_observed_failures": remaining_budget,
+            "observed_consumed_fraction": consumed_fraction,
         },
         "impact": {
             "routes": dict(impacted_routes), "eligible_routes": dict(eligible_routes),

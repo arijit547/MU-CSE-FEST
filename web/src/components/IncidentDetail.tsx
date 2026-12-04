@@ -146,7 +146,10 @@ export function Attribution({
       </div>}
       <div className="buttons">
         <button type="button" className="secondary" disabled={busy || !actor.trim()}
-          onClick={() => onReview({ decision: "confirm", rationale })}>Confirm attribution</button>
+          onClick={() => onReview({
+            decision: "confirm",
+            rationale: rationale.trim() || "Confirmed attribution against cited evidence",
+          })}>Confirm attribution</button>
         {!editing ? <button type="button" className="secondary" disabled={busy}
           onClick={() => {
             setObjectKind(cause.object_kind ?? "");
@@ -154,10 +157,10 @@ export function Attribution({
             setFieldPath(cause.fields?.[0]?.path ?? "");
             setEditing(true);
           }}>Correct attribution</button> : <>
-          <button type="button" disabled={busy || !actor.trim() || !objectName.trim()}
+          <button type="button" disabled={busy || !actor.trim() || !objectName.trim() || !rationale.trim()}
             onClick={() => {
               onReview({
-                decision: "correct", rationale,
+                decision: "correct", rationale: rationale.trim(),
                 object_kind: objectKind.trim() || undefined,
                 object_name: objectName.trim() || undefined,
                 field: fieldPath.trim() || undefined,

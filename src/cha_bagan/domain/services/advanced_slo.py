@@ -141,13 +141,25 @@ def evaluate_merchant_sli(bundle: FixtureBundle, config: dict) -> dict:
         value = event.get("value")
         if not _is_finite_number(value) or value < 0:
             continue
-        bucket = totals.setdefault(merchant_id, {"http_requests_total": 0, "http_requests_errors_total": 0})
-        bucket[name] += value
+        bucket = totals.setdefault(merchant_id, {})
+        bucket[name] = bucket.get(name, 0) + value
 
     merchants: dict[str, dict] = {}
     breaching_merchants: list[str] = []
     for merchant_id in sorted(totals):
         bucket = totals[merchant_id]
+        has_total = "http_requests_total" in bucket
+        has_errors = "http_requests_errors_total" in bucket
+        if not (has_total and has_errors):
+            merchants[merchant_id] = {
+                "count": bucket.get("http_requests_total", 0),
+                "errors": bucket.get("http_requests_errors_total"),
+                "error_rate": None,
+                "availability": None,
+                "breached": False,
+                "status": "INCOMPLETE_METRICS",
+            }
+            continue
         count = bucket["http_requests_total"]
         errors = bucket["http_requests_errors_total"]
         if count > 0:
@@ -164,6 +176,7 @@ def evaluate_merchant_sli(bundle: FixtureBundle, config: dict) -> dict:
             "error_rate": error_rate,
             "availability": availability,
             "breached": breached,
+            "status": "AVAILABLE",
         }
         if breached:
             breaching_merchants.append(merchant_id)
@@ -202,7 +215,13 @@ def detect_scrape_gap(bundle: FixtureBundle, max_gap_seconds: int = 30) -> dict:
                 "source": "request_timestamps",
             })
 
-    if total_seconds > 0:
+    metric_events = bundle.records.get("metric", [])
+    has_healthy_up = any(
+        event.get("name") == "up" and _is_finite_number(event.get("value")) and event["value"] == 1
+        for event in metric_events
+    )
+
+    if total_seconds > 0 and not has_healthy_up:
         if not observed_offsets:
             _record_missing_span(0, total_seconds)
         else:
@@ -282,11 +301,22 @@ def evaluate_verification_hold(
     plan = incident.get("plan") or {}
     diff = plan.get("diff") or []
     readback = (incident.get("_target") or {}).get("fields") or {}
-    cause_type = (incident.get("attributed_cause") or {}).get("cause_type")
-    if diff:
+    attributed = incident.get("attributed_cause") or {}
+    cause_type = attributed.get("cause_type")
+    attributed_fields = attributed.get("fields") or []
+
+    required_restores: dict[str, object] = {}
+    for field in attributed_fields:
+        if isinstance(field, dict) and field.get("path") and field.get("before") is not None:
+            required_restores[field["path"]] = field["before"]
+    for field in diff:
+        if isinstance(field, dict) and field.get("path"):
+            required_restores[field["path"]] = field.get("restore")
+
+    if required_restores:
         cause_removed = all(
-            isinstance(field, dict) and field.get("path") in readback and readback[field["path"]] == field.get("restore")
-            for field in diff
+            path in readback and readback[path] == expected_value
+            for path, expected_value in required_restores.items()
         )
     elif cause_type == "replica_fault" or not readback:
         has_crashing_pod = any(
