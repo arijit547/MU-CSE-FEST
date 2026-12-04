@@ -1,0 +1,13 @@
+service: payments-api
+objective: 0.999
+budget_days: 30
+expected_requests_per_second: 100
+display_window: {name: 5m, seconds: 300}
+exclusions: [canary, mesh_rejected, retry_attempt]
+edge_services: [gateway-edge, payments-api, ledger-service, kyc-service, fx-rates-service]
+internal_only_services: [settlement-service, notification-service, fx-rates-cache]
+tiers:
+  - {name: Tier 1, notification: page, threshold: 14.4, long: {name: 1h, seconds: 3600}, short: {name: 5m, seconds: 300}}
+  - {name: Tier 2, notification: page, threshold: 6, long: {name: 6h, seconds: 21600}, short: {name: 30m, seconds: 1800}}
+  - {name: Tier 3, notification: ticket, threshold: 3, long: {name: 24h, seconds: 86400}, short: {name: 2h, seconds: 7200}}
+  - {name: Tier 4, notification: ticket, threshold: 1, long: {name: 72h, seconds: 259200}, short: {name: 6h, seconds: 21600}}

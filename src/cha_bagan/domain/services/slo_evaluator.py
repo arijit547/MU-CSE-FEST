@@ -1,0 +1,147 @@
+from collections import Counter
+from datetime import datetime, timedelta
+
+from cha_bagan.domain.models import FixtureBundle
+
+
+def _summary(total: int, errors: int) -> dict:
+    return {
+        "count": total, "errors": errors, "error_rate": errors / total if total else None,
+        "availability": (total - errors) / total if total else None,
+    }
+
+
+def _exclusions(attempt_number: int, is_canary: bool, mesh_rejected: bool) -> frozenset[str]:
+    return frozenset(
+        rule for rule, matches in (
+            ("canary", is_canary), ("mesh_rejected", mesh_rejected), ("retry_attempt", attempt_number > 1)
+        ) if matches
+    )
+
+
+def _population(groups: dict, enabled: frozenset) -> dict:
+    total = errors = 0
+    for (flags, failed), count in groups.items():
+        if flags.isdisjoint(enabled):
+            total += count
+            errors += count if failed else 0
+    return _summary(total, errors)
+
+
+def _metrics(bundle: FixtureBundle, start, config: dict, enabled: frozenset) -> dict | None:
+    buckets: dict = {}
+    for event in bundle.records["metric"]:
+        name = event["name"]
+        labels = event.get("labels", {})
+        if name not in ("http_requests_total", "http_requests_errors_total") or labels.get("service") != config["service"]:
+            continue
+        if (datetime.fromisoformat(event["window_start"]) != start
+                or datetime.fromisoformat(event["window_end"]) != bundle.end):
+            continue
+        flags = _exclusions(labels["attempt_number"], labels["is_canary"], labels["mesh_rejected"])
+        bucket = buckets.setdefault(flags, {})
+        bucket[name] = bucket.get(name, 0) + event["value"]
+    if not buckets or any(set(bucket) != {"http_requests_total", "http_requests_errors_total"}
+                          for bucket in buckets.values()):
+        return None
+    groups = {}
+    for flags, bucket in buckets.items():
+        errors = bucket["http_requests_errors_total"]
+        total = bucket["http_requests_total"]
+        if not 0 <= errors <= total:
+            return None
+        groups[(flags, True)] = errors
+        groups[(flags, False)] = total - errors
+    return _population(groups, enabled)
+
+
+def evaluate(bundle: FixtureBundle, config: dict) -> dict:
+    enabled = frozenset(config["exclusions"])
+    if not enabled.issubset({"canary", "mesh_rejected", "retry_attempt"}):
+        raise ValueError("Unknown SLI exclusion rule")
+    objective = config["objective"]
+    if not 0 < objective < 1:
+        raise ValueError("SLO objective must be between zero and one")
+    allowed_error = 1 - objective
+    display = config["display_window"]
+    display_start = bundle.end - timedelta(seconds=display["seconds"])
+    is_edge_service = config["service"] in config["edge_services"]
+    groups: Counter = Counter()
+    traffic: Counter = Counter()
+    edge: Counter = Counter()
+    failures: Counter = Counter()
+    impacted_routes: Counter = Counter()
+    eligible_routes: Counter = Counter()
+    for row in bundle.requests:
+        if row.service != config["service"]:
+            continue
+        flags = _exclusions(row.attempt_number, row.is_canary, row.mesh_rejected)
+        failed = row.outcome == "error"
+        eligible = is_edge_service and flags.isdisjoint(enabled)
+        elapsed = int((bundle.end - row.timestamp).total_seconds())
+        traffic[elapsed] += 1
+        if eligible:
+            edge[elapsed] += 1
+            failures[elapsed] += int(failed)
+        if row.timestamp >= display_start:
+            groups[(flags, failed)] += 1
+            if eligible:
+                eligible_routes[row.route] += 1
+                if failed:
+                    impacted_routes[row.route] += 1
+
+    def burn_window(window: dict) -> dict:
+        seconds = window["seconds"]
+        covered = sum(0 < offset <= seconds for offset in traffic)
+        count = sum(count for offset, count in edge.items() if 0 < offset <= seconds)
+        errors = sum(count for offset, count in failures.items() if 0 < offset <= seconds)
+        ready = is_edge_service and covered == seconds and count > 0
+        return {
+            **window, "covered_seconds": covered, "count": count, "errors": errors,
+            "status": "AVAILABLE" if ready else "COVERAGE_UNAVAILABLE",
+            "rate": errors / count / allowed_error if ready else None,
+        }
+
+    tiers = []
+    for tier in config["tiers"]:
+        long, short = burn_window(tier["long"]), burn_window(tier["short"])
+        threshold = tier["threshold"]
+        fired = all(side["rate"] is not None and side["rate"] >= threshold for side in (long, short))
+        tiers.append({**tier, "long": long, "short": short, "fired": fired, "logic": "AND"})
+    raw = _population(groups, frozenset())
+    selected = _population(groups, enabled) if is_edge_service else _summary(0, 0)
+    excluded = {
+        rule: {
+            "count": sum(count for (flags, _), count in groups.items() if rule in flags),
+            "errors": sum(count for (flags, failed), count in groups.items() if rule in flags and failed),
+            "without_rule": _population(groups, enabled - {rule}) if is_edge_service else _summary(0, 0),
+        } for rule in config["exclusions"]
+    }
+    for item in excluded.values():
+        fallback = item["without_rule"]["availability"]
+        current = selected["availability"]
+        item["availability_delta_without_rule"] = fallback - current if fallback is not None and current is not None else None
+
+    projected_budget = round(config["expected_requests_per_second"] * config["budget_days"] * 86400 * allowed_error)
+    observed = sum(failures.values())
+    return {
+        "sli": {
+            "service": config["service"], "objective": objective, "window": display["name"],
+            "window_start": display_start.isoformat(), "window_end": bundle.end.isoformat(),
+            "raw": raw, "edge": selected, "user_visible_error_rate": selected["error_rate"],
+            "metric_edge": _metrics(bundle, display_start, config, enabled) if is_edge_service else None,
+            "exclusions": excluded, "unique_excluded": raw["count"] - selected["count"] if is_edge_service else 0,
+            "coverage_status": burn_window(display)["status"],
+        },
+        "burn": tiers,
+        "budget": {
+            "days": config["budget_days"], "assumed_requests_per_second": config["expected_requests_per_second"],
+            "projected_failed_requests_allowed": projected_budget, "observed_failures": observed,
+            "remaining_after_observed_failures": max(0, projected_budget - observed),
+            "observed_consumed_fraction": observed / projected_budget if projected_budget else None,
+        },
+        "impact": {"routes": dict(impacted_routes), "eligible_routes": dict(eligible_routes),
+                   "failed_edge_requests": selected["errors"],
+                   "edge_requests": selected["count"], "retry_attempts": sum(
+                       count for (flags, _), count in groups.items() if "retry_attempt" in flags)},
+    }

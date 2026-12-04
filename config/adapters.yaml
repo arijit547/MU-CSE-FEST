@@ -1,0 +1,8 @@
+store: sqlite
+metrics: fixture
+logs: fixture
+traces: fixture
+changes: fixture
+reasoning: rules
+remediation: simulated
+clock: fixed

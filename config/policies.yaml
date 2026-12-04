@@ -1,0 +1,2 @@
+human_recency_seconds: 1800
+emergency_pattern: '\bEMERGENCY-[0-9]+\b'
