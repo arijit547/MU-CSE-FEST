@@ -1,3 +1,4 @@
+import time
 from collections.abc import Callable
 from datetime import datetime
 from hashlib import sha256
@@ -26,6 +27,7 @@ from cha_bagan.domain.services.lifecycle import (
     record,
     transition,
 )
+from cha_bagan.domain.services.self_observability import PlatformTelemetryMonitor
 from cha_bagan.domain.services.slo_evaluator import evaluate
 
 
@@ -36,12 +38,14 @@ def _public(incident: dict) -> dict:
 class IncidentService:
     def __init__(self, fixtures: FixtureSource, store: AuditStore, cluster: Remediation,
                  clock_for: Callable[[datetime], Clock], config: dict, reasoning: Reasoning | None = None,
-                 fault_reasoning: Reasoning | None = None):
+                 fault_reasoning: Reasoning | None = None, monitor: PlatformTelemetryMonitor | None = None):
         self.fixtures, self.store, self.cluster = fixtures, store, cluster
         self.clock_for = clock_for
         self.config = config
         self.reasoning = reasoning
         self.fault_reasoning = fault_reasoning
+        self.monitor = monitor or PlatformTelemetryMonitor()
+        self.monitor.record_heartbeat(time.time())
 
     def get_control_state(self) -> dict:
         controls = self.store.get_controls()
@@ -70,28 +74,64 @@ class IncidentService:
         })
         return {**self.get_control_state(), "actor": actor, "rationale": rationale}
 
+    def platform_observability(self) -> dict:
+        return self.monitor.evaluate_platform_slo(time.time())
+
+    def prometheus_metrics(self) -> str:
+        now = time.time()
+        self.monitor.record_scrape(now)
+        return self.monitor.render_prometheus_metrics(now)
+
+    def remediation_mode(self) -> str:
+        return str(self.config.get("adapters", {}).get("remediation", "simulated"))
+
     def scenarios(self) -> list[dict]:
         return self.fixtures.list_scenarios()
 
     def run_scenario(self, dataset_id: str) -> dict:
+        started = time.perf_counter()
         if not any(item["id"] == dataset_id for item in self.fixtures.list_scenarios(include_variants=True)):
+            self.monitor.record_stage_span(
+                "collect", (time.perf_counter() - started) * 1000, False,
+                {"dataset_id": dataset_id}, timestamp_epoch=time.time(),
+            )
             raise NotFoundError(dataset_id)
-        bundle = self.fixtures.load(dataset_id)
-        if bundle.provenance["source_profile"] != "synthetic":
-            raise CommandError("SOURCE_UNSUPPORTED", "This replay accepts the synthetic source profile.")
-        corrections = self.store.list_corrections()
-        control = self.get_control_state()
-        active_reasoning = (
-            self.fault_reasoning
-            if bundle.provenance.get("reasoning_adapter") == "fault" and self.fault_reasoning is not None
-            else self.reasoning
+        try:
+            bundle = self.fixtures.load(dataset_id)
+            if bundle.provenance["source_profile"] != "synthetic":
+                raise CommandError("SOURCE_UNSUPPORTED", "This replay accepts the synthetic source profile.")
+            corrections = self.store.list_corrections()
+            control = self.get_control_state()
+            active_reasoning = (
+                self.fault_reasoning
+                if bundle.provenance.get("reasoning_adapter") == "fault" and self.fault_reasoning is not None
+                else self.reasoning
+            )
+            incident, events = collect_incident(
+                bundle, self.config["slo"], self.config["policies"],
+                self.clock_for(bundle.end), reasoning=active_reasoning, corrections=corrections,
+                autonomy_level=control["configured_autonomy"], kill_switch_active=control["kill_switch_active"],
+            )
+            stored = self.store.create(incident, events)
+        except Exception:
+            self.monitor.record_stage_span(
+                "pipeline", (time.perf_counter() - started) * 1000, False,
+                {"dataset_id": dataset_id}, timestamp_epoch=time.time(),
+            )
+            raise
+        now = time.time()
+        elapsed_ms = (time.perf_counter() - started) * 1000
+        self.monitor.record_stage_span(
+            "pipeline", elapsed_ms, True, {"dataset_id": dataset_id}, timestamp_epoch=now,
         )
-        incident, events = collect_incident(
-            bundle, self.config["slo"], self.config["policies"],
-            self.clock_for(bundle.end), reasoning=active_reasoning, corrections=corrections,
-            autonomy_level=control["configured_autonomy"], kill_switch_active=control["kill_switch_active"],
-        )
-        return _public(self.store.create(incident, events))
+        self.monitor.record_heartbeat(now)
+        reasoning_rep = incident.get("reasoning") or {}
+        if reasoning_rep:
+            degraded = "fallback" in str(reasoning_rep.get("mode", ""))
+            self.monitor.record_dependency_call(
+                "reasoning", elapsed_ms, ok=not degraded, degraded=degraded, timestamp_epoch=now,
+            )
+        return _public(stored)
 
     def get_incident(self, incident_id: str) -> dict:
         return _public(self.store.get(incident_id))
@@ -338,8 +378,18 @@ class IncidentService:
             actor = approval["actor"] if approval and approval["decision"] == "approve" else "agent-L3"
             receipt_id = "ACT-" + sha256(f"{incident_id}:{key}".encode()).hexdigest()[:16]
             transition(incident, events, "EXECUTING", "action_started", actor=actor, receipt_id=receipt_id)
+            target_payload = {
+                **(incident["_target"] or {}),
+                "idempotency_key": key,
+                "approved_by": actor,
+            }
+            plan_payload = {
+                **plan,
+                **({"file": incident["attributed_cause"]["file"]}
+                   if incident["attributed_cause"].get("file") and "file" not in plan else {}),
+            }
             try:
-                incident["_target"] = self.cluster.apply(incident["_target"], plan)
+                incident["_target"] = self.cluster.apply(target_payload, plan_payload)
             except CommandError as error:
                 transition(incident, events, "ESCALATED", "action_failed", reason=str(error), receipt_id=receipt_id)
                 failure = {"error": error.code, "message": str(error), "receipt_id": receipt_id}
@@ -347,10 +397,12 @@ class IncidentService:
                 return failure
             transition(incident, events, "VERIFYING", "action_applied", actor=actor, receipt_id=receipt_id,
                        target=plan["target"], diff=plan["diff"], evidence=incident["attributed_cause"]["evidence"])
+            git_receipt = incident["_target"].get("git_pr_receipt") if isinstance(incident["_target"], dict) else None
             outcome = {
                 "receipt_id": receipt_id, "status": incident["status"], "target": plan["target"],
-                "simulated": True, "replayed": False, "actor": actor, "applied_at": incident["updated_at"],
-                "diff": plan["diff"],
+                "simulated": git_receipt is None, "replayed": False, "actor": actor,
+                "applied_at": incident["updated_at"], "diff": plan["diff"],
+                **({"git_pr_receipt": git_receipt} if git_receipt is not None else {}),
             }
             incident["_receipts"][key] = {"payload": payload, "outcome": outcome}
             return outcome

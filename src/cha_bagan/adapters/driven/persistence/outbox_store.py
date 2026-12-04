@@ -1,0 +1,356 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import sqlite3
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+_MAX_ATTEMPTS = 3
+
+
+def _canonical_json(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _hash_payload(payload_json: str) -> str:
+    return hashlib.sha256(payload_json.encode("utf-8")).hexdigest()
+
+
+def _timestamp(now: float | None) -> float:
+    ts = time.time() if now is None else float(now)
+    if not math.isfinite(ts):
+        raise ValueError("timestamp must be finite")
+    return ts
+
+
+def _row_to_job(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "incident_id": row["incident_id"],
+        "idempotency_key": row["idempotency_key"],
+        "payload_hash": row["payload_hash"],
+        "payload": json.loads(row["payload_json"]),
+        "payload_json": row["payload_json"],
+        "status": row["status"],
+        "fence_token": row["fence_token"],
+        "worker_id": row["worker_id"],
+        "attempts": row["attempts"],
+        "lease_until": row["lease_until"],
+        "receipt": json.loads(row["receipt_json"]) if row["receipt_json"] is not None else None,
+        "error": row["error"],
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+
+
+def _row_to_receipt(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "incident_id": row["incident_id"],
+        "idempotency_key": row["idempotency_key"],
+        "payload_hash": row["payload_hash"],
+        "fence_token": row["fence_token"],
+        "receipt": json.loads(row["receipt_json"]),
+        "created_at": row["created_at"],
+    }
+
+
+class OutboxStore:
+    """Shared SQLite WAL transactional outbox and durable action receipt store."""
+
+    def __init__(self, path: Path | str) -> None:
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.connection() as connection:
+            connection.execute("PRAGMA journal_mode = WAL")
+            connection.executescript("""
+                CREATE TABLE IF NOT EXISTS outbox_jobs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    incident_id TEXT NOT NULL,
+                    idempotency_key TEXT NOT NULL,
+                    payload_hash TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    fence_token INTEGER NOT NULL DEFAULT 0,
+                    worker_id TEXT,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    lease_until REAL,
+                    receipt_json TEXT,
+                    error TEXT,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    UNIQUE(incident_id, idempotency_key)
+                );
+                CREATE INDEX IF NOT EXISTS idx_outbox_jobs_claimable
+                    ON outbox_jobs(status, lease_until, id);
+                CREATE TABLE IF NOT EXISTS action_receipts (
+                    incident_id TEXT NOT NULL,
+                    idempotency_key TEXT NOT NULL,
+                    payload_hash TEXT NOT NULL,
+                    fence_token INTEGER NOT NULL,
+                    receipt_json TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    PRIMARY KEY(incident_id, idempotency_key)
+                );
+            """)
+
+    @contextmanager
+    def connection(self, write: bool = False) -> Iterator[sqlite3.Connection]:
+        connection = sqlite3.connect(self.path, timeout=10, isolation_level=None)
+        connection.row_factory = sqlite3.Row
+        try:
+            connection.execute("PRAGMA foreign_keys = ON")
+            connection.execute("PRAGMA busy_timeout = 10000")
+            connection.execute("PRAGMA synchronous = NORMAL")
+            if write:
+                connection.execute("BEGIN IMMEDIATE")
+            yield connection
+            if write:
+                connection.commit()
+        except BaseException:
+            if connection.in_transaction:
+                connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    def enqueue(
+        self,
+        incident_id: str,
+        idempotency_key: str,
+        payload: dict[str, Any],
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        payload_json = _canonical_json(payload)
+        payload_hash = _hash_payload(payload_json)
+        ts = _timestamp(now)
+
+        with self.connection(write=True) as connection:
+            existing = connection.execute(
+                "SELECT * FROM outbox_jobs WHERE incident_id = ? AND idempotency_key = ?",
+                (incident_id, idempotency_key),
+            ).fetchone()
+            if existing is not None:
+                if existing["payload_hash"] != payload_hash:
+                    raise ValueError("IDEMPOTENCY_CONFLICT")
+                return {**_row_to_job(existing), "replayed": True}
+
+            cursor = connection.execute(
+                """
+                INSERT INTO outbox_jobs (
+                    incident_id,
+                    idempotency_key,
+                    payload_hash,
+                    payload_json,
+                    status,
+                    fence_token,
+                    worker_id,
+                    attempts,
+                    lease_until,
+                    receipt_json,
+                    error,
+                    created_at,
+                    updated_at
+                ) VALUES (?, ?, ?, ?, 'PENDING', 0, NULL, 0, NULL, NULL, NULL, ?, ?)
+                """,
+                (incident_id, idempotency_key, payload_hash, payload_json, ts, ts),
+            )
+            inserted = connection.execute(
+                "SELECT * FROM outbox_jobs WHERE id = ?",
+                (cursor.lastrowid,),
+            ).fetchone()
+            assert inserted is not None
+            return {**_row_to_job(inserted), "replayed": False}
+
+    def claim_next(
+        self,
+        worker_id: str,
+        lease_seconds: float = 30.0,
+        now: float | None = None,
+    ) -> dict[str, Any] | None:
+        lease = float(lease_seconds)
+        if not math.isfinite(lease) or lease < 0:
+            raise ValueError("lease_seconds must be finite and non-negative")
+        ts = _timestamp(now)
+        lease_until = ts + lease
+        if not math.isfinite(lease_until):
+            raise ValueError("lease_until must be finite")
+
+        with self.connection(write=True) as connection:
+            connection.execute(
+                """
+                UPDATE outbox_jobs
+                SET status = 'FAILED',
+                    lease_until = NULL,
+                    error = 'MAX_ATTEMPTS_EXCEEDED_ON_LEASE_EXPIRY',
+                    updated_at = ?
+                WHERE status = 'CLAIMED'
+                  AND lease_until IS NOT NULL
+                  AND lease_until <= ?
+                  AND attempts >= ?
+                """,
+                (ts, ts, _MAX_ATTEMPTS),
+            )
+
+            candidate = connection.execute(
+                """
+                SELECT id FROM outbox_jobs
+                WHERE status = 'PENDING'
+                   OR (
+                       status = 'CLAIMED'
+                       AND lease_until IS NOT NULL
+                       AND lease_until <= ?
+                       AND attempts < ?
+                   )
+                ORDER BY id ASC
+                LIMIT 1
+                """,
+                (ts, _MAX_ATTEMPTS),
+            ).fetchone()
+            if candidate is None:
+                return None
+
+            job_id = candidate["id"]
+            updated = connection.execute(
+                """
+                UPDATE outbox_jobs
+                SET status = 'CLAIMED',
+                    fence_token = fence_token + 1,
+                    worker_id = ?,
+                    attempts = attempts + 1,
+                    lease_until = ?,
+                    updated_at = ?
+                WHERE id = ?
+                  AND (
+                      status = 'PENDING'
+                      OR (
+                          status = 'CLAIMED'
+                          AND lease_until IS NOT NULL
+                          AND lease_until <= ?
+                          AND attempts < ?
+                      )
+                  )
+                """,
+                (worker_id, lease_until, ts, job_id, ts, _MAX_ATTEMPTS),
+            )
+            if updated.rowcount != 1:
+                return None
+
+            row = connection.execute(
+                "SELECT * FROM outbox_jobs WHERE id = ?",
+                (job_id,),
+            ).fetchone()
+            return _row_to_job(row) if row is not None else None
+
+    def complete(
+        self,
+        job_id: int,
+        fence_token: int,
+        receipt: dict[str, Any],
+        now: float | None = None,
+    ) -> bool:
+        receipt_json = _canonical_json(receipt)
+        ts = _timestamp(now)
+
+        with self.connection(write=True) as connection:
+            row = connection.execute(
+                """
+                SELECT incident_id, idempotency_key, payload_hash, status, fence_token
+                FROM outbox_jobs
+                WHERE id = ?
+                """,
+                (job_id,),
+            ).fetchone()
+            if row is None or row["status"] != "CLAIMED" or row["fence_token"] != fence_token:
+                return False
+
+            updated = connection.execute(
+                """
+                UPDATE outbox_jobs
+                SET status = 'COMPLETED',
+                    lease_until = NULL,
+                    receipt_json = ?,
+                    error = NULL,
+                    updated_at = ?
+                WHERE id = ? AND status = 'CLAIMED' AND fence_token = ?
+                """,
+                (receipt_json, ts, job_id, fence_token),
+            )
+            if updated.rowcount != 1:
+                return False
+
+            connection.execute(
+                """
+                INSERT INTO action_receipts (
+                    incident_id,
+                    idempotency_key,
+                    payload_hash,
+                    fence_token,
+                    receipt_json,
+                    created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    row["incident_id"],
+                    row["idempotency_key"],
+                    row["payload_hash"],
+                    fence_token,
+                    receipt_json,
+                    ts,
+                ),
+            )
+            return True
+
+    def fail(
+        self,
+        job_id: int,
+        fence_token: int,
+        error: str,
+        *,
+        retryable: bool = False,
+        now: float | None = None,
+    ) -> bool:
+        ts = _timestamp(now)
+
+        with self.connection(write=True) as connection:
+            row = connection.execute(
+                "SELECT status, fence_token, attempts FROM outbox_jobs WHERE id = ?",
+                (job_id,),
+            ).fetchone()
+            if row is None or row["status"] != "CLAIMED" or row["fence_token"] != fence_token:
+                return False
+
+            next_status = "PENDING" if (retryable and row["attempts"] < _MAX_ATTEMPTS) else "FAILED"
+            updated = connection.execute(
+                """
+                UPDATE outbox_jobs
+                SET status = ?,
+                    worker_id = CASE WHEN ? = 'PENDING' THEN NULL ELSE worker_id END,
+                    lease_until = NULL,
+                    error = ?,
+                    updated_at = ?
+                WHERE id = ? AND status = 'CLAIMED' AND fence_token = ?
+                """,
+                (next_status, next_status, str(error), ts, job_id, fence_token),
+            )
+            return updated.rowcount == 1
+
+    def get_receipt(self, incident_id: str, idempotency_key: str) -> dict[str, Any] | None:
+        with self.connection() as connection:
+            row = connection.execute(
+                "SELECT * FROM action_receipts WHERE incident_id = ? AND idempotency_key = ?",
+                (incident_id, idempotency_key),
+            ).fetchone()
+            return _row_to_receipt(row) if row is not None else None
+
+    def get_job(self, job_id: int) -> dict[str, Any] | None:
+        with self.connection() as connection:
+            row = connection.execute(
+                "SELECT * FROM outbox_jobs WHERE id = ?",
+                (job_id,),
+            ).fetchone()
+            return _row_to_job(row) if row is not None else None

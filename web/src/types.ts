@@ -185,3 +185,11 @@ export type Event = {
 };
 export type Dataset = { id: string; title: string };
 export type Receipt = { receipt_id: string; replayed: boolean };
+export type PlatformAlert = { name: string; firing: boolean; reason: string };
+export type PlatformObservability = {
+  availability: number | null;
+  degraded_mode: boolean;
+  degraded_reasons: string[];
+  alerts: Record<string, PlatformAlert> | PlatformAlert[];
+  burn_tiers?: { name: string; fired: boolean }[];
+};

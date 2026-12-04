@@ -17,6 +17,7 @@ import type {
   Dataset,
   Event,
   Incident,
+  PlatformObservability,
   Receipt,
   Slo,
 } from "./types";
@@ -36,6 +37,7 @@ function App() {
   const [events, setEvents] = useState<Event[]>([]);
   const [control, setControl] = useState<ControlState | null>(null);
   const [calibration, setCalibration] = useState<CalibrationMetrics | null>(null);
+  const [platformObs, setPlatformObs] = useState<PlatformObservability | null>(null);
   const [objective, setObjective] = useState("99.9");
   const [recomputed, setRecomputed] = useState<Slo | null>(null);
   const [actor, setActor] = useState("");
@@ -47,12 +49,14 @@ function App() {
   const [busy, setBusy] = useState(false);
 
   async function refreshMeta() {
-    const [ctrl, cal] = await Promise.all([
+    const [ctrl, cal, obs] = await Promise.all([
       request<ControlState>("/control"),
       request<CalibrationMetrics>("/calibration"),
+      request<PlatformObservability>("/platform/observability"),
     ]);
     setControl(ctrl);
     setCalibration(cal);
+    setPlatformObs(obs);
   }
 
   async function refresh(id: string) {
@@ -214,10 +218,13 @@ function App() {
 
   const applied = events.some((event) => event.event_type === "action_applied");
   const canEditPlan = Boolean(
-    incident?.plan && !["EXECUTING", "VERIFYING", "RESOLVED"].includes(incident.status),
+    incident?.plan && !incident.approval && !["EXECUTING", "VERIFYING", "RESOLVED"].includes(incident.status),
   );
   const canTakeOver = Boolean(incident && incident.status !== "RESOLVED" && !incident.taken_over);
   const reviewedCount = calibration ? calibration.confirmed_count + calibration.corrected_count : 0;
+  const firingAlerts = platformObs
+    ? (Array.isArray(platformObs.alerts) ? platformObs.alerts : Object.values(platformObs.alerts)).filter((a) => a.firing)
+    : [];
 
   return <>
     <header className="masthead"><div className="shell identity">
@@ -251,6 +258,12 @@ function App() {
           Calibration · {reviewedCount} reviewed ·{" "}
           {calibration.attribution_precision === null ? "n/a" : percent(calibration.attribution_precision, 0)} precision ·{" "}
           {calibration.corrections_stored} corrections
+        </span>}
+        {platformObs && <span
+          className={platformObs.degraded_mode || firingAlerts.length > 0 ? "label warning" : "label source"}
+          title={firingAlerts.length > 0 ? firingAlerts.map((a) => `${a.name}: ${a.reason}`).join(" | ") : "Platform self-observability (R13 / §14B) healthy"}
+        >
+          Platform §14B · {platformObs.degraded_mode ? "DEGRADED" : firingAlerts.length > 0 ? `${firingAlerts.length} alert(s)` : "Healthy"}
         </span>}
         <span className="label source">Synthetic Dev</span>
       </div>

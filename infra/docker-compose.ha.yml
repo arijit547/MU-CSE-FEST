@@ -1,0 +1,147 @@
+services:
+  haproxy:
+    image: haproxy:2.9-alpine
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./haproxy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    networks:
+      - default
+      - backend
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    depends_on:
+      - api-1
+      - api-2
+    restart: unless-stopped
+
+  api-1:
+    image: ghcr.io/astral-sh/uv:python3.14-bookworm-slim
+    working_dir: /app
+    command:
+      - uv
+      - run
+      - --locked
+      - uvicorn
+      - --factory
+      - cha_bagan.composition.container:build_app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8765"
+    environment:
+      CHA_BAGAN_DB: /var/lib/cha-bagan/ops.sqlite
+      CHA_BAGAN_REASONING_ADAPTER: rules
+      CHA_BAGAN_INSTANCE_ID: api-1
+      UV_PROJECT_ENVIRONMENT: /tmp/cha-bagan-venv
+    volumes:
+      - ../src:/app/src:ro
+      - ../config:/app/config:ro
+      - ../fixtures:/app/fixtures:ro
+      - ../web/dist:/app/web/dist:ro
+      - ../pyproject.toml:/app/pyproject.toml:ro
+      - ../uv.lock:/app/uv.lock:ro
+      - cha_bagan_data:/var/lib/cha-bagan
+    networks:
+      - backend
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; assert urllib.request.urlopen('http://127.0.0.1:8765/ready', timeout=1).status == 200"
+      interval: 1s
+      timeout: 1s
+      retries: 2
+    restart: unless-stopped
+
+  api-2:
+    image: ghcr.io/astral-sh/uv:python3.14-bookworm-slim
+    working_dir: /app
+    command:
+      - uv
+      - run
+      - --locked
+      - uvicorn
+      - --factory
+      - cha_bagan.composition.container:build_app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8765"
+    environment:
+      CHA_BAGAN_DB: /var/lib/cha-bagan/ops.sqlite
+      CHA_BAGAN_REASONING_ADAPTER: rules
+      CHA_BAGAN_INSTANCE_ID: api-2
+      UV_PROJECT_ENVIRONMENT: /tmp/cha-bagan-venv
+    volumes:
+      - ../src:/app/src:ro
+      - ../config:/app/config:ro
+      - ../fixtures:/app/fixtures:ro
+      - ../web/dist:/app/web/dist:ro
+      - ../pyproject.toml:/app/pyproject.toml:ro
+      - ../uv.lock:/app/uv.lock:ro
+      - cha_bagan_data:/var/lib/cha-bagan
+    networks:
+      - backend
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; assert urllib.request.urlopen('http://127.0.0.1:8765/ready', timeout=1).status == 200"
+      interval: 1s
+      timeout: 1s
+      retries: 2
+    restart: unless-stopped
+
+  worker:
+    image: ghcr.io/astral-sh/uv:python3.14-bookworm-slim
+    working_dir: /app
+    command:
+      - uv
+      - run
+      - --locked
+      - cha-bagan
+      - worker
+    environment:
+      CHA_BAGAN_DB: /var/lib/cha-bagan/ops.sqlite
+      CHA_BAGAN_REASONING_ADAPTER: rules
+      CHA_BAGAN_INSTANCE_ID: worker-1
+      UV_PROJECT_ENVIRONMENT: /tmp/cha-bagan-venv
+    volumes:
+      - ../src:/app/src:ro
+      - ../config:/app/config:ro
+      - ../fixtures:/app/fixtures:ro
+      - ../web/dist:/app/web/dist:ro
+      - ../pyproject.toml:/app/pyproject.toml:ro
+      - ../uv.lock:/app/uv.lock:ro
+      - cha_bagan_data:/var/lib/cha-bagan
+    networks:
+      - backend
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    depends_on:
+      - api-1
+      - api-2
+    restart: unless-stopped
+
+networks:
+  default: {}
+  backend:
+    internal: true
+
+volumes:
+  cha_bagan_data:
