@@ -2,6 +2,7 @@ import { defineConfig } from "vite";
 
 const BACKEND_ROUTES = [
   "/scenarios",
+  "/services",
   "/incidents",
   "/history",
   "/control",

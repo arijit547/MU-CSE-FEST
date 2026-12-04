@@ -192,6 +192,34 @@ function App() {
     });
   }
 
+  function resumeIncident() {
+    if (!incident) return;
+    const id = incident.incident_id;
+    return interact(async () => {
+      await request(`${incidentPath(id)}/resume`, {
+        actor: actor.trim() || "incident-commander",
+        role: "incident-commander",
+        rationale: "Operator resumed agent control from console",
+      });
+      await refresh(id);
+      setNotice(`Agent resumed for ${id}`);
+    });
+  }
+
+  function reopenIncident() {
+    if (!incident) return;
+    const id = incident.incident_id;
+    return interact(async () => {
+      await request(`${incidentPath(id)}/reopen`, {
+        actor: actor.trim() || "sre-oncall",
+        role: "sre-oncall",
+        rationale: "Reopened from operator console while preserving prior closure",
+      });
+      await refresh(id);
+      setNotice(`Incident ${id} reopened (prior closure preserved)`);
+    });
+  }
+
   function runAction() {
     if (!incident?.plan) return;
     const { incident_id, plan } = incident;
@@ -226,6 +254,11 @@ function App() {
     incident?.plan && !incident.approval && !["EXECUTING", "VERIFYING", "RESOLVED"].includes(incident.status),
   );
   const canTakeOver = Boolean(incident && incident.status !== "RESOLVED" && !incident.taken_over);
+  const canResume = Boolean(
+    incident && !control?.kill_switch_active && (incident.taken_over || incident.status === "ESCALATED") && incident.status !== "RESOLVED",
+  );
+  const effectiveAutonomy = control?.effective_autonomy ?? "L2";
+  const executionBlockedByAutonomy = effectiveAutonomy === "L0" || effectiveAutonomy === "L1";
   const l3AllowlistedActions = new Set(["retry_with_backoff", "refresh", "circuit_break_route"]);
   const l3BlockingGuards = new Set(["human_recency", "emergency_record"]);
   const canRunAtL3 = Boolean(
@@ -337,14 +370,19 @@ function App() {
             <h2>Operator decision</h2>
             <Plan incident={incident} />
             <div className="controls">
+              {executionBlockedByAutonomy && incident.status !== "RESOLVED" && <p className="muted" role="status">
+                {effectiveAutonomy === "L0"
+                  ? "Autonomy L0 (Observe-only): telemetry is read and explained; proposals and execution are disabled."
+                  : "Autonomy L1 (Suggest-only): proposals can be reviewed, but execution requires L2 (with approval) or L3."}
+              </p>}
               {incident.status !== "RESOLVED" &&
                 <label>Demo operator name<input value={actor} onChange={(event) => setActor(event.target.value)} maxLength={128} /></label>}
               <div className="buttons">
-                {incident.status === "AWAITING_APPROVAL" && !incident.approval && <>
+                {incident.status === "AWAITING_APPROVAL" && !incident.approval && effectiveAutonomy !== "L0" && <>
                   <button disabled={busy || !actor.trim()} onClick={() => void operatorCommand("approvals", { decision: "approve" })}>Approve rollback</button>
                   <button className="secondary" disabled={busy || !actor.trim()} onClick={() => void operatorCommand("approvals", { decision: "reject" })}>Reject</button>
                 </>}
-                {incident.status === "AWAITING_APPROVAL" && (incident.approval?.decision === "approve" || canRunAtL3) &&
+                {incident.status === "AWAITING_APPROVAL" && !executionBlockedByAutonomy && (incident.approval?.decision === "approve" || canRunAtL3) &&
                   <button disabled={busy} onClick={() => void runAction()}>
                     {incident.approval?.decision === "approve" ? "Run approved action" : "Run L3 auto action"}
                   </button>}
@@ -357,13 +395,17 @@ function App() {
                   <button disabled={busy || !actor.trim()} onClick={() => void operatorCommand("verification")}>Verify observed recovery</button>}
                 {incident.status === "VERIFYING" && incident.recovery?.verified &&
                   <button disabled={busy || !actor.trim()} onClick={() => void operatorCommand("closure")}>Close incident</button>}
-                {canEditPlan && <button type="button" className="secondary" disabled={busy} onClick={() => {
+                {incident.status === "RESOLVED" &&
+                  <button type="button" className="secondary" disabled={busy} onClick={() => void reopenIncident()}>Reopen incident</button>}
+                {canEditPlan && effectiveAutonomy !== "L0" && <button type="button" className="secondary" disabled={busy} onClick={() => {
                   setStepDraft(incident.plan?.steps[0]?.description ?? "");
                   setPlanRationale("");
                   setEditingPlan((open) => !open);
                 }}>{editingPlan ? "Close plan editor" : "Edit plan"}</button>}
                 {canTakeOver && <button type="button" className="secondary" disabled={busy}
                   onClick={() => void takeOverIncident()}>Take over (L0)</button>}
+                {canResume && <button type="button" className="secondary" disabled={busy}
+                  onClick={() => void resumeIncident()}>Resume agent</button>}
               </div>
               {editingPlan && canEditPlan && incident.plan && <div className="plan-edit">
                 <label>Primary step description ({incident.plan.steps[0]?.level ?? "step 1"})

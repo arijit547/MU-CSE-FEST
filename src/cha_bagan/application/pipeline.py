@@ -69,71 +69,119 @@ def collect_incident(
     result["sli"]["merchant"] = merchant_sli
     result["sli"]["scrape_gap"] = scrape_gap
 
-    cause = correlate_advanced(bundle, result, latency_sli, scrape_gap)
-    if cause is None:
-        cause = attribute(bundle)
-    signals = classify_response_signals(bundle)
-    if "signal_classifications" not in cause and signals:
-        cause = {**cause, "signal_classifications": signals}
-
-    # R14: Match and apply prior operator attribution corrections on already-attributed incidents
-    # (never bypass the evidence_required guard on NEEDS_REVIEW blind-spot incidents, and scope to dataset_id).
-    matched_corrections: list[dict] = []
-    reused_correction_info: dict | None = None
-    if cause.get("status") == "ATTRIBUTED":
-        for corr in corrections or ():
-            if not isinstance(corr, dict) or corr.get("kind") == "plan_edit":
-                continue
-            before_cause = corr.get("before")
-            after_cause = corr.get("after")
-            if not isinstance(before_cause, dict) or not isinstance(after_cause, dict):
-                continue
-            if corr.get("dataset_id") != provenance["dataset_id"]:
-                continue
-            changed = any(
-                after_cause.get(k) != before_cause.get(k)
-                for k in ("object_kind", "object_name", "namespace", "fields", "revision", "file")
-            )
-            if changed:
-                matched_corrections.append(corr)
-
-    if matched_corrections:
-        latest = matched_corrections[0]
-        before_target = "/".join(
-            str(v) for v in (cause.get("object_kind"), cause.get("namespace"), cause.get("object_name")) if v
-        )
-        after_cause = latest["after"]
-        updated_cause = {**cause}
-        for key in ("object_kind", "object_name", "namespace", "revision", "file"):
-            if after_cause.get(key):
-                updated_cause[key] = after_cause[key]
-        if after_cause.get("fields"):
-            updated_cause["fields"] = after_cause["fields"]
-        updated_cause.setdefault("object_kind", "Resource")
-        updated_cause.setdefault("object_name", updated_cause["object_kind"])
-        after_target = "/".join(
-            str(v)
-            for v in (updated_cause.get("object_kind"), updated_cause.get("namespace"), updated_cause.get("object_name"))
-            if v
-        )
-        updated_cause["reused_correction"] = {
-            "source_incident_id": latest.get("incident_id"),
-            "actor": latest.get("actor"),
-            "rationale": latest.get("rationale"),
-            "before_target": before_target,
-            "after_target": after_target,
-        }
-        cause = updated_cause
-        reused_correction_info = updated_cause["reused_correction"]
-
-    reasoning_report = (
-        reasoning.analyze(bundle, cause, result, matched_corrections)
-        if reasoning is not None else None
-    )
     impact = result["impact"]
-    severity, severity_reason = classify_severity(result, cause)
-    decision = safety_decision(cause, policy, clock, remediation_mode=remediation_mode)
-    plan = propose(cause, decision, impact)
+    reused_correction_info: dict | None = None
+
+    if eff_autonomy == "L0":
+        # §20 R15: L0 Observe-only reads telemetry and explains without proposing attributions or plans.
+        cause = {
+            "status": "NEEDS_REVIEW",
+            "cause_type": "observe_only",
+            "evidence": [],
+            "ruled_out": [],
+            "gaps": [
+                (
+                    "Autonomy is L0 (observe-only): telemetry read and explained; "
+                    "automatic attribution and remediation proposals are paused."
+                )
+            ],
+            "operator_question": (
+                "Raise autonomy to L1+ (or disable the kill switch) to generate attribution and remediation proposals."
+            ),
+        }
+        reasoning_report = None
+        severity, severity_reason = classify_severity(result, None)
+        decision = {
+            "reason": (
+                "Autonomy is L0 (observe-only): telemetry read and explained; "
+                "remediation proposals and execution are disabled."
+            ),
+            "refusing_guard": "autonomy_l0_observe_only",
+            "approval_guards": [],
+            "requires_approval": False,
+        }
+        plan = None
+    else:
+        cause = correlate_advanced(bundle, result, latency_sli, scrape_gap)
+        if cause is None:
+            cause = attribute(bundle)
+        signals = classify_response_signals(bundle)
+        if "signal_classifications" not in cause and signals:
+            cause = {**cause, "signal_classifications": signals}
+
+        # R14: Match and apply prior operator attribution corrections on already-attributed incidents
+        # (never bypass the evidence_required guard on NEEDS_REVIEW blind-spot incidents, and scope to dataset_id).
+        matched_corrections: list[dict] = []
+        if cause.get("status") == "ATTRIBUTED":
+            for corr in corrections or ():
+                if not isinstance(corr, dict) or corr.get("kind") == "plan_edit":
+                    continue
+                before_cause = corr.get("before")
+                after_cause = corr.get("after")
+                if not isinstance(before_cause, dict) or not isinstance(after_cause, dict):
+                    continue
+                if corr.get("dataset_id") != provenance["dataset_id"]:
+                    continue
+                changed = any(
+                    after_cause.get(k) != before_cause.get(k)
+                    for k in ("object_kind", "object_name", "namespace", "fields", "revision", "file")
+                )
+                if changed:
+                    matched_corrections.append(corr)
+
+        if matched_corrections:
+            latest = matched_corrections[0]
+            before_target = "/".join(
+                str(v) for v in (cause.get("object_kind"), cause.get("namespace"), cause.get("object_name")) if v
+            )
+            after_cause = latest["after"]
+            updated_cause = {**cause}
+            for key in ("object_kind", "object_name", "namespace", "revision", "file"):
+                if after_cause.get(key):
+                    updated_cause[key] = after_cause[key]
+            if after_cause.get("fields"):
+                updated_cause["fields"] = after_cause["fields"]
+            updated_cause.setdefault("object_kind", "Resource")
+            updated_cause.setdefault("object_name", updated_cause["object_kind"])
+            after_target = "/".join(
+                str(v)
+                for v in (updated_cause.get("object_kind"), updated_cause.get("namespace"), updated_cause.get("object_name"))
+                if v
+            )
+            updated_cause["reused_correction"] = {
+                "source_incident_id": latest.get("incident_id"),
+                "actor": latest.get("actor"),
+                "rationale": latest.get("rationale"),
+                "before_target": before_target,
+                "after_target": after_target,
+            }
+            cause = updated_cause
+            reused_correction_info = updated_cause["reused_correction"]
+
+        reasoning_report = (
+            reasoning.analyze(bundle, cause, result, matched_corrections)
+            if reasoning is not None else None
+        )
+        # R2: Honor genuine AI abstention (valid LLM output proposing NEEDS_REVIEW with no guardrail violations).
+        if (
+            reasoning_report is not None
+            and reasoning_report.get("mode") == "llm"
+            and not reasoning_report.get("guardrail_violations")
+            and (reasoning_report.get("proposal") or {}).get("proposed_status") == "NEEDS_REVIEW"
+            and cause.get("status") == "ATTRIBUTED"
+        ):
+            prop = reasoning_report["proposal"]
+            abstention_note = prop.get("operator_explanation") or prop.get("summary") or "Reasoning adapter abstained."
+            cause = {
+                **cause,
+                "status": "NEEDS_REVIEW",
+                "ai_abstained": True,
+                "gaps": [*cause.get("gaps", ()), f"AI reasoning abstained: {abstention_note}"],
+            }
+
+        severity, severity_reason = classify_severity(result, cause)
+        decision = safety_decision(cause, policy, clock, remediation_mode=remediation_mode)
+        plan = propose(cause, decision, impact)
 
     trajectory = [
         build_trajectory_step(
@@ -141,16 +189,23 @@ def collect_incident(
             f"Evaluated edge SLI, latency p99 ({latency_sli['fired']}), scrape gap ({scrape_gap['has_gap']}).",
             "query_metrics", {"service": slo["service"], "window": slo["display_window"]["name"]},
             f"severity={severity}, edge_errors={impact['failed_edge_requests']}",
-            ["INPUT_INJECTION_FLAGGED"] if injection_flags else ["INPUT_CLEAN"], 12,
-        ),
-        build_trajectory_step(
-            2, "attribution", {"evidence_count": len(cause.get("evidence", []))},
-            f"Correlated signals -> {cause['status']} ({cause.get('cause_type', 'none')}).",
-            "propose_attribution", {"status": cause["status"], "target": cause.get("object_name")},
-            f"evidence={len(cause.get('evidence', []))}, gaps={len(cause.get('gaps', []))}",
-            list((reasoning_report or {}).get("guardrail_violations", ())) or ["OUTPUT_VALIDATED"], 18,
+            [
+                *(["INPUT_INJECTION_FLAGGED"] if injection_flags else ["INPUT_CLEAN"]),
+                *([f"AUTONOMY_{eff_autonomy}"] if eff_autonomy == "L0" else []),
+            ],
+            12,
         ),
     ]
+    if eff_autonomy != "L0":
+        trajectory.append(
+            build_trajectory_step(
+                2, "attribution", {"evidence_count": len(cause.get("evidence", []))},
+                f"Correlated signals -> {cause['status']} ({cause.get('cause_type', 'none')}).",
+                "propose_attribution", {"status": cause["status"], "target": cause.get("object_name")},
+                f"evidence={len(cause.get('evidence', []))}, gaps={len(cause.get('gaps', []))}",
+                list((reasoning_report or {}).get("guardrail_violations", ())) or ["OUTPUT_VALIDATED"], 18,
+            )
+        )
     if plan is not None:
         trajectory.append(
             build_trajectory_step(

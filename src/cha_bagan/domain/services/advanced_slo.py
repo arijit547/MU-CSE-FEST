@@ -352,6 +352,16 @@ def evaluate_verification_hold(
         affected_routes_observed = bool(observed_routes)
         routes_healthy = coverage_ok and observed is not None and observed >= objective
 
+    orig_sli = incident.get("sli") or {}
+    orig_latency_fired = bool((orig_sli.get("latency") or {}).get("fired"))
+    orig_merchants = list((orig_sli.get("merchant") or {}).get("breaching_merchants") or ())
+    post_latency = sli.get("latency") or {}
+    post_merchant = sli.get("merchant") or {}
+    latency_recovered = (not orig_latency_fired) or (not bool(post_latency.get("fired")))
+    merchant_recovered = (not orig_merchants) or not any(
+        m in (post_merchant.get("breaching_merchants") or ()) for m in orig_merchants
+    )
+
     symptom_resolved = (
         post_action
         and hold_satisfied
@@ -359,6 +369,8 @@ def evaluate_verification_hold(
         and coverage_ok
         and observed is not None
         and observed >= objective
+        and latency_recovered
+        and merchant_recovered
     )
     verified = cause_removed and symptom_resolved
 
@@ -380,6 +392,8 @@ def evaluate_verification_hold(
         "verified": verified,
         "cause_removed": cause_removed,
         "symptom_resolved": symptom_resolved,
+        "latency_recovered": latency_recovered,
+        "merchant_recovered": merchant_recovered,
         "post_action_observations": post_action,
         "hold_satisfied": hold_satisfied,
         "hold_elapsed_seconds": hold_elapsed_seconds,

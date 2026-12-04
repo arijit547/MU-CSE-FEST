@@ -701,8 +701,10 @@ class TempoTracesAdapter(_BaseHttpTelemetryAdapter):
         limit: int = 20,
         budget: QueryBudget | None = None,
     ) -> tuple[list[dict[str, Any]], str]:
+        start_param = str(int(start)) if isinstance(start, (int, float)) and math.isfinite(start) else str(start)
+        end_param = str(int(end)) if isinstance(end, (int, float)) and math.isfinite(end) else str(end)
         params = urllib.parse.urlencode(
-            {"q": traceql, "start": str(start), "end": str(end), "limit": str(limit)}
+            {"q": traceql, "start": start_param, "end": end_param, "limit": str(limit)}
         )
         query_url = f"{self.base_url}/api/search?{params}"
         payload = self._execute_get(query_url, budget=budget)

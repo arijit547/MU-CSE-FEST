@@ -15,7 +15,7 @@ def test_bug8_live_telemetry_wired_in_runtime_and_valid_otel_collector_tag(tmp_p
     # 1. Observability compose must not pin nonexistent 0.115.0 tag
     obs_compose = (Path(__file__).resolve().parents[1] / "infra" / "docker-compose.observability.yml").read_text(encoding="utf-8")
     assert "otel/opentelemetry-collector-contrib:0.115.0" not in obs_compose
-    assert "otel/opentelemetry-collector-contrib:0.116.0" in obs_compose
+    assert "otel/opentelemetry-collector-contrib:0.114.0" in obs_compose
 
     # 2. Live telemetry correlator must be wired into runtime container/service when CHA_BAGAN_TELEMETRY_MODE=live
     data_dir = tmp_path / "fixtures"

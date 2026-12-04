@@ -97,7 +97,7 @@ class SQLiteAuditStore:
 
     def _append(self, connection: sqlite3.Connection, incident_id: str, events: list[dict]) -> None:
         connection.executemany("INSERT INTO incident_events (incident_id, payload) VALUES (?, ?)",
-                               [(incident_id, json.dumps(event, allow_nan=False)) for event in events])
+                            [(incident_id, json.dumps(event, allow_nan=False)) for event in events])
 
     def create(self, incident: dict, events: list[dict]) -> dict:
         incident_id = incident["incident_id"]

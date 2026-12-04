@@ -351,22 +351,36 @@ def compute_calibration_metrics(incidents: list[dict], corrections: list[dict]) 
     abstentions = 0
     confirmed = 0
     corrected = 0
+    confirmed_attributed = 0
+    corrected_attributed = 0
+    confirmed_abstentions = 0
+    corrected_abstentions = 0
     unreviewed = 0
     valid_evidence = 0
     reused_corrections = 0
 
     for inc in incidents:
         cause_status = (inc.get("attributed_cause") or {}).get("status") or inc.get("status")
-        if cause_status == "ATTRIBUTED":
+        is_attributed = cause_status == "ATTRIBUTED"
+        is_abstention = cause_status == "NEEDS_REVIEW"
+        if is_attributed:
             attributed += 1
-        elif cause_status == "NEEDS_REVIEW":
+        elif is_abstention:
             abstentions += 1
 
         review_status = inc.get("review_status") or "UNREVIEWED"
         if review_status == "CONFIRMED":
             confirmed += 1
+            if is_attributed:
+                confirmed_attributed += 1
+            elif is_abstention:
+                confirmed_abstentions += 1
         elif review_status == "CORRECTED":
             corrected += 1
+            if is_attributed:
+                corrected_attributed += 1
+            elif is_abstention:
+                corrected_abstentions += 1
         else:
             unreviewed += 1
 
@@ -376,7 +390,8 @@ def compute_calibration_metrics(incidents: list[dict], corrections: list[dict]) 
         if ((inc.get("reasoning") or {}).get("applied_corrections") or 0) > 0:
             reused_corrections += 1
 
-    reviewed = confirmed + corrected
+    reviewed_attributed = confirmed_attributed + corrected_attributed
+    reviewed_abstentions = confirmed_abstentions + corrected_abstentions
     return {
         "total_incidents": total,
         "attributed_count": attributed,
@@ -384,7 +399,12 @@ def compute_calibration_metrics(incidents: list[dict], corrections: list[dict]) 
         "confirmed_count": confirmed,
         "corrected_count": corrected,
         "unreviewed_count": unreviewed,
-        "attribution_precision": confirmed / reviewed if reviewed > 0 else None,
+        "attribution_precision": (
+            confirmed_attributed / reviewed_attributed if reviewed_attributed > 0 else None
+        ),
+        "correct_abstention_rate": (
+            confirmed_abstentions / reviewed_abstentions if reviewed_abstentions > 0 else None
+        ),
         "abstention_rate": abstentions / total if total > 0 else None,
         "evidence_path_validity": valid_evidence / total if total > 0 else None,
         "corrections_stored": len(corrections),

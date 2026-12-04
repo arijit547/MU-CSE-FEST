@@ -138,6 +138,16 @@ class IncidentService:
     def scenarios(self) -> list[dict]:
         return self.fixtures.list_scenarios()
 
+    def services(self) -> dict:
+        slo = self.config.get("slo", {})
+        return {
+            "default_service": slo.get("service", "payments-api"),
+            "objective": slo.get("objective", 0.999),
+            "budget_days": slo.get("budget_days", 30),
+            "edge_services": list(slo.get("edge_services", ())),
+            "internal_only_services": list(slo.get("internal_only_services", ())),
+        }
+
     def run_scenario(self, dataset_id: str) -> dict:
         started = time.perf_counter()
         if not any(item["id"] == dataset_id for item in self.fixtures.list_scenarios(include_variants=True)):
@@ -391,6 +401,26 @@ class IncidentService:
             return _public(incident)
         return self.store.mutate(incident_id, apply)
 
+    def resume(self, incident_id: str, actor: str, role: str, rationale: str) -> dict:
+        control = self.get_control_state()
+        if control["kill_switch_active"]:
+            raise CommandError("KILL_SWITCH_ACTIVE", "Cannot resume agent while kill switch is active.")
+
+        def apply(incident: dict, events: list[dict]) -> dict:
+            if incident["status"] == "RESOLVED":
+                raise CommandError("INVALID_STATE_TRANSITION", "Resolved incidents must be reopened rather than resumed.")
+            if not incident.get("taken_over") and incident["status"] != "ESCALATED":
+                raise CommandError("INVALID_STATE_TRANSITION", "Incident is neither taken over nor escalated.")
+            incident["taken_over"] = False
+            incident["takeover"] = None
+            incident["autonomy_level"] = control["effective_autonomy"]
+            if incident["status"] == "ESCALATED":
+                transition(incident, events, "PLANNING", "agent_resumed", actor=actor, role=role, rationale=rationale)
+            else:
+                record(incident, events, "agent_resumed", actor, role=role, rationale=rationale)
+            return _public(incident)
+        return self.store.mutate(incident_id, apply)
+
     def check_timeout(self, incident_id: str, now_iso: str | None = None) -> dict:
         parsed_now: datetime | None = None
         if now_iso is not None:
@@ -489,6 +519,14 @@ class IncidentService:
                 msg = "An operator has taken over this incident (autonomy forced to L0)."
                 record(incident, events, "action_refused", guard="operator_takeover", reason=msg)
                 return {"error": "OPERATOR_TAKEOVER_ACTIVE", "guard": "operator_takeover", "message": msg}
+            if control["effective_autonomy"] == "L0":
+                msg = "Autonomy is L0 (observe-only); remediation execution is disabled."
+                record(incident, events, "action_refused", guard="autonomy_level", reason=msg)
+                return {"error": "AUTONOMY_L0_OBSERVE_ONLY", "guard": "autonomy_level", "message": msg}
+            if control["effective_autonomy"] == "L1":
+                msg = "Autonomy is L1 (suggest-only); raise autonomy to L2 (with approval) or L3 to execute actions."
+                record(incident, events, "action_refused", guard="autonomy_level", reason=msg)
+                return {"error": "AUTONOMY_L1_SUGGEST_ONLY", "guard": "autonomy_level", "message": msg}
 
             approval = incident["approval"]
             auto_ok, _auto_reason = can_auto_execute(
@@ -615,6 +653,11 @@ class IncidentService:
         control = self.get_control_state()
         if control["kill_switch_active"]:
             raise CommandError("KILL_SWITCH_ACTIVE", "Kill switch is active; refusing target mutation.")
+        if control["effective_autonomy"] in ("L0", "L1"):
+            raise CommandError(
+                f"AUTONOMY_{control['effective_autonomy']}_BLOCKED",
+                f"Autonomy {control['effective_autonomy']} does not permit executing remediation.",
+            )
 
         def apply_mutation(incident: dict, events: list[dict]) -> dict:
             if incident.get("taken_over"):
@@ -713,6 +756,8 @@ class IncidentService:
         try:
             bundle = self.fixtures.load(dataset)
             result = evaluate(bundle, current["_slo_config"])
+            result["sli"]["latency"] = evaluate_latency_sli(bundle, current["_slo_config"])
+            result["sli"]["merchant"] = evaluate_merchant_sli(bundle, current["_slo_config"])
         except (NotFoundError, KeyError, OSError, ValueError) as error:
             raise CommandError("RECOVERY_DATA_UNAVAILABLE", "The configured recovery sample is unavailable.", 503) from error
 
@@ -778,5 +823,16 @@ class IncidentService:
                 )
             )
             incident["trajectory"] = traj
+            return _public(incident)
+        return self.store.mutate(incident_id, apply)
+
+    def reopen(self, incident_id: str, actor: str, role: str, rationale: str) -> dict:
+        def apply(incident: dict, events: list[dict]) -> dict:
+            if incident["status"] != "RESOLVED":
+                raise CommandError("INVALID_STATE_TRANSITION", "Only RESOLVED incidents can be reopened.")
+            # Preserve prior closure record and history while returning to ATTRIBUTING per §9.
+            incident["reopened"] = {"actor": actor, "role": role, "rationale": rationale, "at": incident["updated_at"]}
+            incident["recovery"] = None
+            transition(incident, events, "ATTRIBUTING", "incident_reopened", actor=actor, role=role, rationale=rationale)
             return _public(incident)
         return self.store.mutate(incident_id, apply)

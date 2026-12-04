@@ -1,38 +1,87 @@
 import re
+from collections.abc import Sequence
 from datetime import datetime
+from typing import Protocol
 
 from cha_bagan.domain.ports import Clock
 
+RECOVERY_LADDER: tuple[str, ...] = (
+    "retry with backoff",
+    "refresh",
+    "circuit-break",
+    "fall back",
+    "roll back",
+    "quarantine",
+    "escalate to a human",
+)
 
-def safety_decision(cause: dict, policy: dict, clock: Clock, remediation_mode: str = "simulated") -> dict:
-    if cause["status"] != "ATTRIBUTED":
-        return {"reason": "Evidence does not support an executable proposal.", "refusing_guard": "evidence_required",
-                "approval_guards": [], "requires_approval": False}
 
-    change = cause.get("change")
-    if not change:
-        return {
-            "reason": "Subset or replica anomaly has no Git configuration change to roll back; operator review required.",
-            "refusing_guard": None, "approval_guards": ["approval"], "requires_approval": True,
-        }
-    committed_raw = change.get("committed_at")
-    age = (clock.now() - datetime.fromisoformat(committed_raw)).total_seconds() if committed_raw else None
-    recency = policy["human_recency_seconds"]
-    guards, reasons = [], []
-    if change.get("actor_type") == "human" and age is not None and 0 <= age <= recency:
-        guards.append("human_recency")
-        author = change.get("author") or "unknown-actor"
-        reasons.append(f"{author} committed the change {age / 60:g} min before this decision "
-                    f"(approval required within {recency / 60:g} min).")
-    identifier = change.get("change_record_id")
-    pattern = policy["emergency_pattern"]
-    raw_message = change.get("message")
-    message = raw_message if isinstance(raw_message, str) else ""
-    if isinstance(identifier, str) and re.fullmatch(pattern, identifier) and identifier in re.findall(pattern, message):
-        guards.append("emergency_record")
-        reasons.append(f"Emergency change record {identifier} requires human approval.")
+class SafetyGuard(Protocol):
+    """Composable Chain-of-Responsibility guard evaluated before remediation."""
 
-    if change.get("self_heal"):
+    name: str
+
+    def evaluate(
+        self,
+        cause: dict,
+        policy: dict,
+        clock: Clock,
+        *,
+        remediation_mode: str,
+        guards: list[str],
+        reasons: list[str],
+    ) -> dict | None: ...
+
+
+class HumanRecencyGuard:
+    name = "human_recency"
+
+    def evaluate(
+        self, cause: dict, policy: dict, clock: Clock, *,
+        remediation_mode: str, guards: list[str], reasons: list[str],
+    ) -> dict | None:
+        change = cause.get("change") or {}
+        committed_raw = change.get("committed_at")
+        age = (clock.now() - datetime.fromisoformat(committed_raw)).total_seconds() if committed_raw else None
+        recency = policy["human_recency_seconds"]
+        if change.get("actor_type") == "human" and age is not None and 0 <= age <= recency:
+            guards.append(self.name)
+            author = change.get("author") or "unknown-actor"
+            reasons.append(
+                f"{author} committed the change {age / 60:g} min before this decision "
+                f"(approval required within {recency / 60:g} min)."
+            )
+        return None
+
+
+class EmergencyRecordGuard:
+    name = "emergency_record"
+
+    def evaluate(
+        self, cause: dict, policy: dict, clock: Clock, *,
+        remediation_mode: str, guards: list[str], reasons: list[str],
+    ) -> dict | None:
+        change = cause.get("change") or {}
+        identifier = change.get("change_record_id")
+        pattern = policy["emergency_pattern"]
+        raw_message = change.get("message")
+        message = raw_message if isinstance(raw_message, str) else ""
+        if isinstance(identifier, str) and re.fullmatch(pattern, identifier) and identifier in re.findall(pattern, message):
+            guards.append(self.name)
+            reasons.append(f"Emergency change record {identifier} requires human approval.")
+        return None
+
+
+class SelfHealOwnershipGuard:
+    name = "self_heal_ownership"
+
+    def evaluate(
+        self, cause: dict, policy: dict, clock: Clock, *,
+        remediation_mode: str, guards: list[str], reasons: list[str],
+    ) -> dict | None:
+        change = cause.get("change") or {}
+        if not change.get("self_heal"):
+            return None
         controller = change.get("controller") or "The owning controller"
         if remediation_mode == "git_pr":
             guards.append("self_heal_git_pr")
@@ -40,23 +89,98 @@ def safety_decision(cause: dict, policy: dict, clock: Clock, remediation_mode: s
                 f"{controller} owns this resource with self-heal enabled; out-of-band patches are blocked, "
                 "so remediation must proceed through an approved Git PR Saga."
             )
-        else:
+            return None
+        return {
+            "reason": " ".join([*reasons, f"{controller} will revert this out-of-band action."]),
+            "refusing_guard": self.name,
+            "approval_guards": list(guards),
+            "requires_approval": False,
+        }
+
+
+class SyncWindowGuard:
+    name = "sync_window"
+
+    def evaluate(
+        self, cause: dict, policy: dict, clock: Clock, *,
+        remediation_mode: str, guards: list[str], reasons: list[str],
+    ) -> dict | None:
+        change = cause.get("change") or {}
+        if change.get("sync_in_progress"):
             return {
-                "reason": " ".join([*reasons, f"{controller} will revert this out-of-band action."]),
-                "refusing_guard": "self_heal_ownership",
-                "approval_guards": guards, "requires_approval": False,
+                "reason": " ".join([*reasons, "An active sync controls this target."]),
+                "refusing_guard": self.name,
+                "approval_guards": list(guards),
+                "requires_approval": False,
+            }
+        return None
+
+
+DEFAULT_SAFETY_GUARDS: tuple[SafetyGuard, ...] = (
+    HumanRecencyGuard(),
+    EmergencyRecordGuard(),
+    SelfHealOwnershipGuard(),
+    SyncWindowGuard(),
+)
+
+
+class SafetyChain:
+    """Extensible Chain-of-Responsibility evaluator for remediation safety guards."""
+
+    def __init__(self, guards: Sequence[SafetyGuard] = DEFAULT_SAFETY_GUARDS) -> None:
+        self.guards = tuple(guards)
+
+    def evaluate(
+        self,
+        cause: dict,
+        policy: dict,
+        clock: Clock,
+        remediation_mode: str = "simulated",
+    ) -> dict:
+        if cause["status"] != "ATTRIBUTED":
+            return {
+                "reason": "Evidence does not support an executable proposal.",
+                "refusing_guard": "evidence_required",
+                "approval_guards": [],
+                "requires_approval": False,
             }
 
-    if change.get("sync_in_progress"):
+        change = cause.get("change")
+        if change is None:
+            return {
+                "reason": "Subset or replica anomaly has no Git configuration change to roll back; operator review required.",
+                "refusing_guard": None,
+                "approval_guards": ["approval"],
+                "requires_approval": True,
+            }
+
+        approval_guards: list[str] = []
+        reasons: list[str] = []
+        for guard in self.guards:
+            refusal = guard.evaluate(
+                cause, policy, clock,
+                remediation_mode=remediation_mode,
+                guards=approval_guards,
+                reasons=reasons,
+            )
+            if refusal is not None:
+                return refusal
+
+        if not reasons:
+            reasons.append("Operator approval is required by the simulated rollback policy.")
         return {
-            "reason": " ".join([*reasons, "An active sync controls this target."]),
-            "refusing_guard": "sync_window",
-            "approval_guards": guards, "requires_approval": False,
+            "reason": " ".join(reasons),
+            "refusing_guard": None,
+            "approval_guards": approval_guards or ["approval"],
+            "requires_approval": True,
         }
-    if not reasons:
-        reasons.append("Operator approval is required by the simulated rollback policy.")
-    return {"reason": " ".join(reasons), "refusing_guard": None,
-            "approval_guards": guards or ["approval"], "requires_approval": True}
+
+
+DEFAULT_SAFETY_CHAIN = SafetyChain()
+
+
+def safety_decision(cause: dict, policy: dict, clock: Clock, remediation_mode: str = "simulated") -> dict:
+    return DEFAULT_SAFETY_CHAIN.evaluate(cause, policy, clock, remediation_mode=remediation_mode)
 
 
 def propose(cause: dict, decision: dict, impact: dict) -> dict | None:
@@ -67,7 +191,19 @@ def propose(cause: dict, decision: dict, impact: dict) -> dict | None:
     target = "/".join(value for value in (obj_kind, cause.get("namespace"), obj_name) if value)
     cause_type = cause.get("cause_type", "mesh_config")
     action_type = "rollback_mesh_config"
-    if cause_type == "replica_fault":
+    if cause_type == "transient_upstream":
+        action_type = "retry_with_backoff"
+        steps = [
+            {"level": "retry with backoff", "description": f"Apply bounded exponential backoff retry on {target}."},
+            {"level": "escalate to a human", "description": "Escalate if bounded retries do not clear transient errors."},
+        ]
+    elif cause_type == "stale_config_cache":
+        action_type = "refresh"
+        steps = [
+            {"level": "refresh", "description": f"Trigger safe configuration cache refresh on {target}."},
+            {"level": "escalate to a human", "description": "Escalate if refreshed state still diverges from desired revision."},
+        ]
+    elif cause_type == "replica_fault":
         action_type = "quarantine_pod"
         steps = [
             {"level": "quarantine", "description": f"Isolate crashing pod {cause.get('pod_name')} for crash-dump inspection."},
@@ -116,6 +252,9 @@ def propose(cause: dict, decision: dict, impact: dict) -> dict | None:
             {"level": "roll back", "description": "Restore the observed pool fields on one simulated object."},
             {"level": "escalate to a human", "description": "Stop and escalate if post-action recovery checks fail."},
         ]
+
+    primary_level = steps[0]["level"]
+    ladder_rank = (RECOVERY_LADDER.index(primary_level) + 1) if primary_level in RECOVERY_LADDER else len(RECOVERY_LADDER)
     routes = (
         {route: 0 for route in cause.get("breaching_routes", ())}
         if cause_type == "gray_failure"
@@ -126,6 +265,10 @@ def propose(cause: dict, decision: dict, impact: dict) -> dict | None:
         "target": target, "revision": cause.get("revision") or "none",
         "action_type": action_type, "idempotency_class": "idempotent", "reversible": True,
         "requires_git_pr": requires_git_pr,
+        "ladder_level": primary_level,
+        "ladder_rank": ladder_rank,
+        "ladder_total": len(RECOVERY_LADDER),
+        "recovery_ladder": list(RECOVERY_LADDER),
         "reversibility": "Reversible by restoring the captured pre-action field values with a new approved plan.",
         "blast_radius": {
             "target": target, "caller": cause.get("caller") or "gateway-edge",

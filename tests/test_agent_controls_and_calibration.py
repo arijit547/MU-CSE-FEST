@@ -420,6 +420,7 @@ def test_compute_calibration_metrics_empty_and_populated():
         "corrected_count": 0,
         "unreviewed_count": 0,
         "attribution_precision": None,
+        "correct_abstention_rate": None,
         "abstention_rate": None,
         "evidence_path_validity": None,
         "corrections_stored": 0,

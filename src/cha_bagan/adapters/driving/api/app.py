@@ -138,6 +138,10 @@ def build_http(commands: IncidentCommand, web_dir: Path) -> FastAPI:
     def scenarios():
         return commands.scenarios()
 
+    @app.get("/services")
+    def services():
+        return commands.services()
+
     @app.post("/scenarios/{dataset_id}/run", status_code=201, dependencies=auth_dep)
     def replay(dataset_id: str, _request: SourceRequest):
         return commands.run_scenario(dataset_id)
@@ -207,6 +211,14 @@ def build_http(commands: IncidentCommand, web_dir: Path) -> FastAPI:
     @app.post("/incidents/{incident_id}/takeover", dependencies=auth_dep)
     def takeover(incident_id: str, body: TakeoverRequest):
         return commands.takeover(incident_id, body.actor, body.role, body.rationale)
+
+    @app.post("/incidents/{incident_id}/resume", dependencies=auth_dep)
+    def resume(incident_id: str, body: TakeoverRequest):
+        return commands.resume(incident_id, body.actor, body.role, body.rationale)
+
+    @app.post("/incidents/{incident_id}/reopen", dependencies=auth_dep)
+    def reopen(incident_id: str, body: TakeoverRequest):
+        return commands.reopen(incident_id, body.actor, body.role, body.rationale)
 
     @app.post("/incidents/{incident_id}/timeout", dependencies=auth_dep)
     def timeout_check(incident_id: str, body: TimeoutCheckRequest):

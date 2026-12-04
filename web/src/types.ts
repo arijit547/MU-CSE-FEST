@@ -169,6 +169,7 @@ export type Incident = Slo & {
   plan: null | {
     target: string; revision: string; action_type?: string; idempotency_class: string;
     reversible?: boolean; reversibility: string; requires_git_pr?: boolean;
+    ladder_level?: string; ladder_rank?: number; ladder_total?: number; recovery_ladder?: string[];
     blast_radius: { caller: string; callee: string; routes: Record<string, number> };
     requires_approval: boolean; steps: { level: string; description: string }[];
     edited_by?: string; edited_role?: string; edit_rationale?: string; edited_at?: string;

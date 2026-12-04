@@ -191,6 +191,9 @@ export function Plan({ incident }: { incident: Incident }) {
     {plan && <>
       <dl>
         <dt>Target</dt><dd><code>{plan.target}</code></dd>
+        {plan.ladder_level && <><dt>Recovery ladder</dt><dd>
+          Level {plan.ladder_rank ?? "?"}/{plan.ladder_total ?? 7} · <strong>{plan.ladder_level}</strong>
+        </dd></>}
         <dt>Idempotency</dt><dd>{plan.idempotency_class}</dd>
         <dt>Reversibility</dt><dd>{plan.reversibility}</dd>
         <dt>Blast radius</dt><dd>One simulated mesh object · outbound {plan.blast_radius.caller} to {plan.blast_radius.callee}
