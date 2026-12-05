@@ -5,6 +5,15 @@ __pycache__/
 *.egg-info/
 .ops/
 .superpowers/
+.env
+.env.*
+!.env.example
 web/node_modules/
 web/dist/
+fixtures/*.compact.json
+fixtures/advanced/
+fixtures/variants/
+fixtures/agentic/
 dev-data/synthetic/*.compact.json
+dev-data/synthetic/variants/
+dev-data/synthetic/agentic/

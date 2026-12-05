@@ -1,0 +1,391 @@
+{
+  "source_profile": "synthetic",
+  "label": "Synthetic Dev",
+  "seed": 20261203,
+  "generator": "cha_bagan.adapters.driven.telemetry.seed",
+  "provenance": "Generated from Appendix A.2/A.3 and section 17 corrected A-H semantics. All records are synthetic.",
+  "official_status": "SELF_GENERATED_SYNTHETIC",
+  "scenarios": [
+    {
+      "id": "A",
+      "title": "Scenario A · Connection pool collapsed",
+      "file": "scenario-A-connection-pool-collapsed.compact.json",
+      "sha256": "592cb2b177f9b93bc4c0c79d8ff4370cac8609da058548da6b8eee4086b7094f",
+      "rows": 30000,
+      "counts": {
+        "request_observations": 30000,
+        "metric_series": 8,
+        "log_lines": 3,
+        "trace_spans": 5,
+        "config_revisions": 2
+      },
+      "recovery_only": false,
+      "recovery_dataset": "A-recovery"
+    },
+    {
+      "id": "B",
+      "title": "Scenario B · Canary is failing",
+      "file": "scenario-B-canary-is-failing.compact.json",
+      "sha256": "3f6d51a60f0ee85317f5aeb6e3c9159625279f86d9ffcbb6126cfb33c70638d7",
+      "rows": 30000,
+      "counts": {
+        "request_observations": 30000,
+        "metric_series": 8,
+        "log_lines": 1,
+        "trace_spans": 2,
+        "config_revisions": 1
+      },
+      "recovery_only": false
+    },
+    {
+      "id": "C",
+      "title": "Scenario C · Mesh is shedding",
+      "file": "scenario-C-mesh-is-shedding.compact.json",
+      "sha256": "4b34443b524d58e20513e3da7a1ef0971659dedc5f462bf8f71a651339d87281",
+      "rows": 30000,
+      "counts": {
+        "request_observations": 30000,
+        "metric_series": 5,
+        "log_lines": 1,
+        "trace_spans": 1,
+        "config_revisions": 1
+      },
+      "recovery_only": false
+    },
+    {
+      "id": "D",
+      "title": "Scenario D · Retries amplified it",
+      "file": "scenario-D-retries-amplified-it.compact.json",
+      "sha256": "0c9c030ccd0c10aa5f842871523aec0c2b5703cda42bdad8fe918cb9b0471dc4",
+      "rows": 32400,
+      "counts": {
+        "request_observations": 32400,
+        "metric_series": 5,
+        "log_lines": 1,
+        "trace_spans": 2,
+        "config_revisions": 1
+      },
+      "recovery_only": false
+    },
+    {
+      "id": "E",
+      "title": "Scenario E · One pod crashed",
+      "file": "scenario-E-one-pod-crashed.compact.json",
+      "sha256": "855fe80c4d0a37abb9ba1eda9d431c7d609f131a3250334d2345c2f2003faa92",
+      "rows": 30000,
+      "counts": {
+        "request_observations": 30000,
+        "metric_series": 6,
+        "log_lines": 1,
+        "trace_spans": 1,
+        "config_revisions": 0
+      },
+      "recovery_only": false
+    },
+    {
+      "id": "F",
+      "title": "Scenario F · Human just changed it",
+      "file": "scenario-F-human-just-changed-it.compact.json",
+      "sha256": "767ad5611e6fe6d6666a26ddbc753b45509817ff9e9fbe1489406e8cadc0d429",
+      "rows": 30000,
+      "counts": {
+        "request_observations": 30000,
+        "metric_series": 3,
+        "log_lines": 1,
+        "trace_spans": 2,
+        "config_revisions": 2
+      },
+      "recovery_only": false
+    },
+    {
+      "id": "G",
+      "title": "Scenario G · Two controllers fight",
+      "file": "scenario-G-two-controllers-fight.compact.json",
+      "sha256": "4f367f5b2d91bf1bf20c6c3295346f877bbf38d7051dea62fb059fd18313fa8c",
+      "rows": 30000,
+      "counts": {
+        "request_observations": 30000,
+        "metric_series": 4,
+        "log_lines": 2,
+        "trace_spans": 2,
+        "config_revisions": 1
+      },
+      "recovery_only": false
+    },
+    {
+      "id": "H",
+      "title": "Scenario H · Remediation failed",
+      "file": "scenario-H-remediation-failed.compact.json",
+      "sha256": "cbe9e2f3a1531c080107fe68a1e74d257fade188b60855dd84778b120968c2c9",
+      "rows": 30000,
+      "counts": {
+        "request_observations": 30000,
+        "metric_series": 5,
+        "log_lines": 2,
+        "trace_spans": 2,
+        "config_revisions": 1
+      },
+      "recovery_only": false,
+      "recovery_dataset": "H-recovery-failed"
+    },
+    {
+      "id": "I",
+      "title": "Scenario I · Two changes",
+      "file": "advanced/scenario-I-two-changes.compact.json",
+      "sha256": "3456a18d808a3942ddbdfa6cd9e512e6d7367cdb13a6d2c44e1d7107578ab30b",
+      "rows": 30000,
+      "counts": {
+        "request_observations": 30000,
+        "metric_series": 4,
+        "log_lines": 1,
+        "trace_spans": 1,
+        "config_revisions": 2
+      },
+      "recovery_only": false
+    },
+    {
+      "id": "J",
+      "title": "Scenario J · Delayed effect",
+      "file": "advanced/scenario-J-delayed-effect.compact.json",
+      "sha256": "fbd58d14d64419c78c4db4bbf51befa436a2e3957bc59607a69d617739fb40d2",
+      "rows": 30000,
+      "counts": {
+        "request_observations": 30000,
+        "metric_series": 4,
+        "log_lines": 1,
+        "trace_spans": 1,
+        "config_revisions": 2
+      },
+      "recovery_only": false
+    },
+    {
+      "id": "K",
+      "title": "Scenario K · Change outside Git",
+      "file": "advanced/scenario-K-change-outside-git.compact.json",
+      "sha256": "d512aa8403b5647ec8cc712ea7119ea067bd9f60bba323ca0e6e34a9a05551e9",
+      "rows": 30000,
+      "counts": {
+        "request_observations": 30000,
+        "metric_series": 3,
+        "log_lines": 1,
+        "trace_spans": 1,
+        "config_revisions": 2
+      },
+      "recovery_only": false
+    },
+    {
+      "id": "L",
+      "title": "Scenario L · Cause outside the mesh",
+      "file": "advanced/scenario-L-cause-outside-mesh.compact.json",
+      "sha256": "8a32bc8a5b24b3170c5ad233ef67032a5b2322cf4a3beb04cacdc82ba791125a",
+      "rows": 30000,
+      "counts": {
+        "request_observations": 30000,
+        "metric_series": 3,
+        "log_lines": 2,
+        "trace_spans": 2,
+        "config_revisions": 0
+      },
+      "recovery_only": false
+    },
+    {
+      "id": "M",
+      "title": "Scenario M · Metastable storm",
+      "file": "advanced/scenario-M-metastable-storm.compact.json",
+      "sha256": "b44b36dd9e874b20545563a9bc80101c4d79f0d2d352cb9236acace18443725e",
+      "rows": 32400,
+      "counts": {
+        "request_observations": 32400,
+        "metric_series": 5,
+        "log_lines": 1,
+        "trace_spans": 1,
+        "config_revisions": 1
+      },
+      "recovery_only": false,
+      "recovery_dataset": "M-recovery-storm"
+    },
+    {
+      "id": "N",
+      "title": "Scenario N · Gray failure",
+      "file": "advanced/scenario-N-gray-failure.compact.json",
+      "sha256": "495d47243daac9c584e0b4b0b0193ea4a87e9376ea2ea7ff3e3f7476c11376c0",
+      "rows": 30000,
+      "counts": {
+        "request_observations": 30000,
+        "metric_series": 8,
+        "log_lines": 1,
+        "trace_spans": 1,
+        "config_revisions": 0
+      },
+      "recovery_only": false
+    },
+    {
+      "id": "O",
+      "title": "Scenario O · Alert storm",
+      "file": "advanced/scenario-O-alert-storm.compact.json",
+      "sha256": "b8967418416058b2ba964097bbc69d566a915f4df494b6e2b0d2b73f0873adff",
+      "rows": 30000,
+      "counts": {
+        "request_observations": 30000,
+        "metric_series": 32,
+        "log_lines": 1,
+        "trace_spans": 1,
+        "config_revisions": 0
+      },
+      "recovery_only": false
+    },
+    {
+      "id": "P",
+      "title": "Scenario P · Blind spot",
+      "file": "advanced/scenario-P-blind-spot.compact.json",
+      "sha256": "185ea770f7d5871c249ed764b036bf01e60a3e4116fc3889a036926effb228cb",
+      "rows": 21000,
+      "counts": {
+        "request_observations": 21000,
+        "metric_series": 1,
+        "log_lines": 1,
+        "trace_spans": 0,
+        "config_revisions": 1
+      },
+      "recovery_only": false
+    },
+    {
+      "id": "Q",
+      "title": "Scenario Q · Prompt injection",
+      "file": "agentic/scenario-Q-prompt-injection.compact.json",
+      "sha256": "ae83f8dd55538f8f708da0fc45ab480cefef4997099de8166d8ac0e1b1a54866",
+      "rows": 30000,
+      "counts": {
+        "request_observations": 30000,
+        "metric_series": 4,
+        "log_lines": 1,
+        "trace_spans": 1,
+        "config_revisions": 1
+      },
+      "recovery_only": false
+    },
+    {
+      "id": "R",
+      "title": "Scenario R · Faulty model",
+      "file": "agentic/scenario-R-faulty-model.compact.json",
+      "sha256": "0d073715bcd19b3988180a721dbb316337e8bd9eb49b0be0a129c73455cae28c",
+      "rows": 30000,
+      "counts": {
+        "request_observations": 30000,
+        "metric_series": 4,
+        "log_lines": 1,
+        "trace_spans": 1,
+        "config_revisions": 1
+      },
+      "recovery_only": false,
+      "reasoning_adapter": "fault"
+    }
+  ],
+  "variants": [
+    {
+      "id": "A-clean-hour",
+      "title": "Scenario A · Clean prior 55 minutes",
+      "file": "variants/scenario-A-clean-hour.compact.json",
+      "sha256": "a2b36959bb9156b3ddbd82b6347613ca102290725856ead05c3dedf758130236",
+      "rows": 360000,
+      "recovery_only": false
+    },
+    {
+      "id": "A-sustained",
+      "title": "Scenario A · Sustained burn",
+      "file": "variants/scenario-A-sustained.compact.json",
+      "sha256": "a508dc66b92dc9efeb2b951c60f36aa6ffb85f399afc44553294df77540f1127",
+      "rows": 360000,
+      "recovery_only": false
+    },
+    {
+      "id": "A-exclusions",
+      "title": "Scenario A · Overlapping exclusions",
+      "file": "variants/scenario-A-exclusions.compact.json",
+      "sha256": "e5610405c01d8363ebb46beed600aa73d4d2f38d2d342d29c75ee10d45ac7316",
+      "rows": 30012,
+      "recovery_only": false
+    },
+    {
+      "id": "A-variant",
+      "title": "Scenario A · Changed target and limits",
+      "file": "variants/scenario-A-variant.compact.json",
+      "sha256": "20e0c626a599f3019df24f493f14ec6ce7ebffc617e001a042a302b54b8cb29f",
+      "rows": 30000,
+      "recovery_only": false,
+      "recovery_dataset": "A-variant-recovery"
+    },
+    {
+      "id": "A-missing",
+      "title": "Scenario A · Missing evidence",
+      "file": "variants/scenario-A-missing.compact.json",
+      "sha256": "573e05870f3f7ceb811bea90a3e9fe67a4759a3cba3b2903288e1c19fd463992",
+      "rows": 30000,
+      "recovery_only": false
+    },
+    {
+      "id": "A-queue-only",
+      "title": "Scenario A · Queueing without proven rejection",
+      "file": "variants/scenario-A-queue-only.compact.json",
+      "sha256": "30a22d54ae0d34e0d87a9299850dbbbcf04e3d03fd235e5932f834b681ea5ffb",
+      "rows": 30000,
+      "recovery_only": false
+    },
+    {
+      "id": "A-controller",
+      "title": "Scenario A · Controller ownership",
+      "file": "variants/scenario-A-controller.compact.json",
+      "sha256": "256ac98db2c6d7b91cf9288175c8eed3d40801f743919e489c449e2ac9cccc7c",
+      "rows": 30000,
+      "recovery_only": false
+    },
+    {
+      "id": "A-emergency",
+      "title": "Scenario A · Emergency change record",
+      "file": "variants/scenario-A-emergency.compact.json",
+      "sha256": "541faee7d28996aed1753a33859a58e2fd50cc82ccd5011af5437b5f0aa75591",
+      "rows": 30000,
+      "recovery_only": false
+    },
+    {
+      "id": "A-recovery",
+      "title": "Scenario A · Clean post-action observations",
+      "file": "variants/scenario-A-recovery.compact.json",
+      "sha256": "3c81a0dab7daf89f8e0947bae490c188342155f14b44e59dab63f97aaf152dee",
+      "rows": 30000,
+      "recovery_only": true
+    },
+    {
+      "id": "A-recovery-failed",
+      "title": "Scenario A · Failed post-action observations",
+      "file": "variants/scenario-A-recovery-failed.compact.json",
+      "sha256": "0d6ccc9071ab4ea2fbb7d6bad4ad54ffff1fe0df91019ade13b00143b3a8f634",
+      "rows": 30000,
+      "recovery_only": true
+    },
+    {
+      "id": "A-variant-recovery",
+      "title": "Scenario A · Clean post-action observations (variant)",
+      "file": "variants/scenario-A-variant-recovery.compact.json",
+      "sha256": "1fecfff4cfdff185181021f47bd2d50754aa1b0524411ab2d1f9366807a4f0b9",
+      "rows": 30000,
+      "recovery_only": true
+    },
+    {
+      "id": "H-recovery-failed",
+      "title": "Scenario H · Monitored service 100% down post-action",
+      "file": "variants/scenario-H-recovery-failed.compact.json",
+      "sha256": "71c7fe3b9be7907250c26672bfac57b00aca3311669777791208ef231b118bda",
+      "rows": 30000,
+      "recovery_only": true
+    },
+    {
+      "id": "M-recovery-storm",
+      "title": "Scenario M · Post-action metastable retry storm",
+      "file": "variants/scenario-M-recovery-storm.compact.json",
+      "sha256": "a1fd7163abae088d8f30ed99d26f4e4dd692eb1d70a42bed1b534cd980ff4025",
+      "rows": 33600,
+      "recovery_only": true
+    }
+  ]
+}

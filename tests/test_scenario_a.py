@@ -4,10 +4,12 @@ from datetime import UTC, timedelta
 
 import pytest
 
+from cha_bagan.adapters.driven.clock.clock import FixedClock
 from cha_bagan.adapters.driven.telemetry.fixture_catalog import FixtureCatalog
 from cha_bagan.adapters.driven.telemetry.seed import seed_datasets
 from cha_bagan.composition.config_loader import load_config
 from cha_bagan.domain.services.attribution_engine import attribute
+from cha_bagan.domain.services.safety_chain import safety_decision
 from cha_bagan.domain.services.slo_evaluator import evaluate
 
 
@@ -20,7 +22,7 @@ def catalog(tmp_path_factory):
     return FixtureCatalog(path)
 
 
-def test_compact_parser_uses_columns_window_and_scope(catalog):
+def test_compact_parser_uses_columns_window_and_scope(catalog, tmp_path):
     data = catalog.load("A")
     first = data.requests[0]
     assert first.timestamp.isoformat() == "2026-12-02T20:05:00+00:00"
@@ -28,6 +30,20 @@ def test_compact_parser_uses_columns_window_and_scope(catalog):
     assert first.raw_id == "REQ-00001"
     assert first.scoped_id == "synthetic:A:REQ-00001"
     assert len(data.requests) == 30_000
+
+    # Parser must also succeed when columns appear in a non-standard order
+    manifest = json.loads((catalog.path / "index.json").read_text(encoding="utf-8"))
+    entry = next(item for item in manifest["scenarios"] if item["id"] == "A")
+    raw = json.loads((catalog.path / entry["file"]).read_text(encoding="utf-8"))
+    cols = raw["request_observations"]["columns"]
+    reordered = list(reversed(cols))
+    raw["request_observations"]["columns"] = reordered
+    raw["request_observations"]["rows"] = [list(reversed(r)) for r in raw["request_observations"]["rows"][:5]]
+    (tmp_path / "index.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (tmp_path / entry["file"]).write_text(json.dumps(raw), encoding="utf-8")
+    reloaded = FixtureCatalog(tmp_path).load("A")
+    assert len(reloaded.requests) == 5
+    assert reloaded.requests[0] == first
 
 
 @pytest.mark.parametrize("bad", ["naive_time", "negative_offset", "row_length", "outcome", "wrong_type"])
@@ -153,3 +169,48 @@ def test_unsupported_object_or_field_requires_review(catalog, key, value):
     connection, pending = data.records["change"]
     records = {**data.records, "change": [connection, {**pending, key: value}]}
     assert attribute(replace(data, records=records))["status"] == "NEEDS_REVIEW"
+
+
+def test_missing_trace_or_callee_server_span_requires_review(catalog):
+    data = catalog.load("A")
+    no_traces = replace(data, records={**data.records, "trace": []})
+    missing_result = attribute(no_traces)
+    assert missing_result["status"] == "NEEDS_REVIEW"
+    assert any("CLIENT 503 span" in gap for gap in missing_result["gaps"])
+
+    trace_id = data.records["log"][0]["trace_id"]
+    callee_only = {
+        "id": "TRC-SERVER-01", "trace_id": trace_id, "span_id": "srv01",
+        "timestamp": data.records["log"][0]["timestamp"], "service": "ledger-service",
+        "span_kind": "SERVER", "status_code": "ERROR", "attributes": {"http.response.status_code": 503},
+    }
+    server_result = attribute(replace(data, records={**data.records, "trace": [callee_only]}))
+    assert server_result["status"] == "NEEDS_REVIEW"
+    assert any("SERVER span exists" in gap for gap in server_result["gaps"])
+
+
+def test_attribution_includes_ruled_out_alternatives(catalog):
+    cause = attribute(catalog.load("A"))
+    assert cause["status"] == "ATTRIBUTED"
+    assert isinstance(cause.get("ruled_out"), list) and len(cause["ruled_out"]) >= 1
+
+
+def test_metrics_with_appendix_a3_labels_do_not_crash(catalog):
+    data = catalog.load("A")
+    a3_metric = {
+        "id": "MET-A3", "name": "http_requests_total",
+        "window_start": data.start.isoformat(), "window_end": data.end.isoformat(),
+        "value": 30_000, "labels": {"service": "payments-api", "rollout": "stable"},
+    }
+    result = evaluate(replace(data, records={**data.records, "metric": [a3_metric]}), load_config()["slo"])
+    assert result["sli"]["edge"]["errors"] == 4_260
+    assert result["sli"]["metric_edge"] is None
+
+
+def test_safety_chain_handles_null_message(catalog):
+    data = catalog.load("A")
+    cause = attribute(data)
+    cause["change"] = {**cause["change"], "change_record_id": "EMERGENCY-521", "message": None}
+    decision = safety_decision(cause, load_config()["policies"], FixedClock(data.end))
+    assert decision["requires_approval"] is True
+    assert "human_recency" in decision["approval_guards"]

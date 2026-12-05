@@ -51,8 +51,17 @@ def test_source_import_boundaries():
 
 
 def test_domain_import_has_no_framework_side_effects():
-    statement = ("import sys, cha_bagan.domain; "
-                 "assert not {'fastapi','yaml','sqlite3','pydantic','uvicorn'} & set(sys.modules)")
+    modules = sorted(
+        ".".join(file.relative_to(ROOT).with_suffix("").parts)
+        for file in (ROOT / "cha_bagan" / "domain").rglob("*.py")
+        if file.name != "__init__.py"
+    )
+    assert "cha_bagan.domain.services.slo_evaluator" in modules
+    statement = (
+        f"import importlib, sys; "
+        f"[importlib.import_module(name) for name in {modules!r}]; "
+        "assert not {'fastapi', 'yaml', 'sqlite3', 'pydantic', 'uvicorn', 'starlette', 'httpx2'} & set(sys.modules)"
+    )
     check = subprocess.run(
         [sys.executable, "-c", statement],
         check=False, capture_output=True, text=True,

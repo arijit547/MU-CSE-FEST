@@ -1,0 +1,52 @@
+# Argo CD Notifications configuration for CHA-BAGAN Ops AI.
+# Apply to the `argocd` namespace so every Argo CD sync automatically stamps
+# `synced_at` onto the matching Git commit in CHA-BAGAN (`POST /webhooks/argocd`).
+#
+# 1. Store your shared secret in argocd-notifications-secret:
+#      kubectl -n argocd patch secret argocd-notifications-secret \
+#        --type merge -p '{"stringData":{"cha-bagan-webhook-token":"<SAME_AS_CHA_BAGAN_ARGOCD_WEBHOOK_SECRET>"}}'
+#
+# 2. Apply this ConfigMap (update the HTTPS webhook URL to your CHA-BAGAN endpoint):
+#      kubectl apply -f infra/argocd/notifications-cm.yaml
+#
+# 3. Annotate each Argo CD Application to subscribe:
+#      notifications.argoproj.io/subscribe.on-sync-succeeded.cha-bagan: ""
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: argocd-notifications-cm
+  namespace: argocd
+data:
+  service.webhook.cha-bagan: |
+    url: https://cha-bagan.ops.svc.cluster.local/webhooks/argocd
+    headers:
+      - name: Content-Type
+        value: application/json
+      - name: X-ArgoCD-Webhook-Token
+        value: $cha-bagan-webhook-token
+
+  template.cha-bagan-sync: |
+    webhook:
+      cha-bagan:
+        method: POST
+        body: |
+          {
+            "app_name": {{ default "" .app.metadata.name | toJson }},
+            "namespace": {{ default "default" .app.spec.destination.namespace | toJson }},
+            "cluster": {{ default .app.spec.destination.server .app.spec.destination.name | toJson }},
+            "environment": {{ if .app.metadata.labels }}{{ default "" (index .app.metadata.labels "environment") | toJson }}{{ else }}""{{ end }},
+            "revision": {{ default "" .app.status.operationState.syncResult.revision | toJson }},
+            "synced_at": {{ default "" .app.status.operationState.finishedAt | toJson }},
+            "sync_status": {{ default "Succeeded" .app.status.operationState.phase | toJson }},
+            "resources": [
+              {{- range $i, $r := .app.status.operationState.syncResult.resources -}}
+              {{- if $i}},{{end -}}
+              {"kind":{{ default "" $r.kind | toJson }},"name":{{ default "" $r.name | toJson }},"namespace":{{ default "" $r.namespace | toJson }}}
+              {{- end -}}
+            ]
+          }
+
+  trigger.on-sync-succeeded: |
+    - when: app.status.operationState.phase in ['Succeeded']
+      oncePer: app.status.operationState.syncResult.revision
+      send: [cha-bagan-sync]

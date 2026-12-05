@@ -1,0 +1,56 @@
+name: CHA-BAGAN Git Change Sync
+
+on:
+  push:
+    branches:
+      - main
+      - dev
+    paths:
+      - "**/*.yaml"
+      - "**/*.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  sync-k8s-changes:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check whether change sync is configured
+        id: configuration
+        env:
+          CHA_BAGAN_API_URL: ${{ secrets.CHA_BAGAN_API_URL }}
+        run: |
+          if [ -n "$CHA_BAGAN_API_URL" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout repository with full history for multi-commit diffs
+        if: steps.configuration.outputs.enabled == 'true'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python 3.14
+        if: steps.configuration.outputs.enabled == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Install pinned PyYAML for manifest diff extraction
+        if: steps.configuration.outputs.enabled == 'true'
+        run: |
+          python -m pip install --no-cache-dir --only-binary :all: "pyyaml==6.0.4"
+
+      - name: Extract K8s/Istio YAML diffs and push to CHA-BAGAN /changes
+        if: steps.configuration.outputs.enabled == 'true'
+        env:
+          CHA_BAGAN_API_URL: ${{ secrets.CHA_BAGAN_API_URL }}
+          CHA_BAGAN_API_TOKEN: ${{ secrets.CHA_BAGAN_API_TOKEN }}
+          GITHUB_EVENT_BEFORE: ${{ github.event.before }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          python scripts/sync_git_changes.py \
+            --base "$GITHUB_EVENT_BEFORE" \
+            --head "$GITHUB_SHA"
