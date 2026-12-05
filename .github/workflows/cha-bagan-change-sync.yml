@@ -40,7 +40,8 @@ jobs:
 
       - name: Install pinned PyYAML for manifest diff extraction
         if: steps.configuration.outputs.enabled == 'true'
-        run: python -m pip install --no-cache-dir "pyyaml==6.0.4"
+        run: |
+          python -m pip install --no-cache-dir --only-binary :all: "pyyaml==6.0.4"
 
       - name: Extract K8s/Istio YAML diffs and push to CHA-BAGAN /changes
         if: steps.configuration.outputs.enabled == 'true'

@@ -186,7 +186,7 @@ class PlatformTelemetryMonitor:
             recovery_timeout_seconds, "recovery_timeout_seconds", min_value=0.0
         )
         objective_f = _require_finite_float(default_objective, "default_objective")
-        if not 0 < objective_f < 1:
+        if objective_f <= 0.0 or objective_f >= 1.0:
             raise ValueError("default_objective must be between 0 and 1")
         silence_f = _require_finite_float(max_silence_seconds, "max_silence_seconds", min_value=0.0)
         scrape_f = _require_finite_float(

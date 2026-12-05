@@ -154,10 +154,16 @@ def main() -> None:
     worker_cmd.add_argument("--worker-id", default=os.environ.get("CHA_BAGAN_INSTANCE_ID", "worker-1"))
     worker_cmd.add_argument("--once", action="store_true")
     args = parser.parse_args()
+    db_arg: Path | None = None
+    if args.db is not None:
+        raw_db = os.fspath(args.db)
+        if "\x00" in raw_db or "?" in raw_db or "#" in raw_db or raw_db.lower().startswith("file:") or ".." in args.db.parts:
+            parser.error(f"Unsafe database path: {raw_db!r}")
+        db_arg = args.db.expanduser().resolve()
     if args.command == "serve":
-        uvicorn.run(build_app(args.data_dir, args.db), host=args.host, port=args.port)
+        uvicorn.run(build_app(args.data_dir, db_arg), host=args.host, port=args.port)
         return
-    service, store, catalog = build_service(args.data_dir, args.db)
+    service, store, catalog = build_service(args.data_dir, db_arg)
     if args.command == "worker":
         from cha_bagan.domain.services.lifecycle import CommandError, NotFoundError
 

@@ -1,5 +1,6 @@
 import hashlib
 import json
+import math
 import re
 import sqlite3
 import time
@@ -134,12 +135,12 @@ class SQLiteAuditStore:
                         if new_sha is None and isinstance(data.get("commit_sha"), str) and data["commit_sha"].strip():
                             new_sha = data["commit_sha"].strip().lower()
                         new_epoch = row_epoch
-                        if new_epoch == 0.0 and isinstance(row_synced, str) and row_synced.strip():
+                        if new_epoch <= 0.0 and isinstance(row_synced, str) and row_synced.strip():
                             try:
                                 new_epoch = _parse_iso_epoch(row_synced)
                             except ValueError:
                                 new_epoch = 0.0
-                        if new_sha != row_sha or new_epoch != row_epoch:
+                        if new_sha != row_sha or not math.isclose(new_epoch, row_epoch):
                             connection.execute(
                                 "UPDATE change_events SET commit_sha = ?, synced_at_epoch = ? WHERE id = ?",
                                 (new_sha, new_epoch, row_id),

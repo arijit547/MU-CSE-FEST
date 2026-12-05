@@ -1136,10 +1136,12 @@ function App() {
                         if (busy || !stepDraft.trim() || !planRationale.trim()) return;
                         void savePlanEdit();
                       }}>
-                        <label>Primary step description ({incident.plan.steps[0]?.level ?? "step 1"})
+                        <label>
+                          <span>Primary step description ({incident.plan.steps[0]?.level ?? "step 1"})</span>
                           <input value={stepDraft} onChange={(event) => setStepDraft(event.target.value)} maxLength={240} required />
                         </label>
-                        <label>Edit rationale
+                        <label>
+                          <span>Edit rationale</span>
                           <input value={planRationale} onChange={(event) => setPlanRationale(event.target.value)}
                             placeholder="Reason for adjusting remediation step" maxLength={128} required />
                         </label>

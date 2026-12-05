@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
+import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
 const require = createRequire(import.meta.url);
@@ -9,8 +11,24 @@ const origin = "http://127.0.0.1:8080";
 const project = process.env.CHA_BAGAN_HA_TEST_PROJECT || "cha-bagan-sse-test";
 assert.match(project, /^cha-bagan-sse-[a-z0-9-]+$/);
 
+function resolveDockerBin() {
+  const configured = process.env.CHA_BAGAN_DOCKER_BIN;
+  if (configured) {
+    assert.ok(path.isAbsolute(configured), "CHA_BAGAN_DOCKER_BIN must be an absolute path");
+    return configured;
+  }
+  const candidates = process.platform === "win32"
+    ? ["C:\\Program Files\\Docker\\Docker\\resources\\bin\\docker.exe"]
+    : ["/usr/bin/docker", "/usr/local/bin/docker", "/opt/homebrew/bin/docker"];
+  const found = candidates.find((candidate) => existsSync(candidate));
+  assert.ok(found, `Docker binary not found in fixed system paths: ${candidates.join(", ")}`);
+  return found;
+}
+
+const DOCKER_BIN = resolveDockerBin();
+
 function compose(...args) {
-  return execFileSync("docker", ["compose", "-p", project, "-f", "infra/docker-compose.ha.yml", ...args], {
+  return execFileSync(DOCKER_BIN, ["compose", "-p", project, "-f", "infra/docker-compose.ha.yml", ...args], {
     encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 45000,
   });
 }

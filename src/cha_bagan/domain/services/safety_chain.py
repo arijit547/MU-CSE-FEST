@@ -256,7 +256,7 @@ def propose(cause: dict, decision: dict, impact: dict) -> dict | None:
     primary_level = steps[0]["level"]
     ladder_rank = (RECOVERY_LADDER.index(primary_level) + 1) if primary_level in RECOVERY_LADDER else len(RECOVERY_LADDER)
     routes = (
-        {route: 0 for route in cause.get("breaching_routes", ())}
+        dict.fromkeys(cause.get("breaching_routes", ()), 0)
         if cause_type == "gray_failure"
         else impact["routes"]
     )

@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
+import re
 import sqlite3
 import time
 from collections.abc import Iterator
@@ -11,6 +13,20 @@ from pathlib import Path
 from typing import Any
 
 _MAX_ATTEMPTS = 3
+_SAFE_DB_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+
+
+def _validate_sqlite_path(path: Path | str) -> Path:
+    raw = os.fspath(path)
+    if not raw or "\x00" in raw or "?" in raw or "#" in raw or raw.lower().startswith("file:"):
+        raise ValueError(f"Unsafe SQLite database path: {raw!r}")
+    candidate = Path(raw)
+    if ".." in candidate.parts:
+        raise ValueError(f"SQLite database path must not contain '..': {raw!r}")
+    resolved = candidate.expanduser().resolve()
+    if not _SAFE_DB_NAME_RE.fullmatch(resolved.name):
+        raise ValueError(f"Unsafe SQLite database filename: {resolved.name!r}")
+    return resolved
 
 
 def _canonical_json(value: Any) -> str:
@@ -29,33 +45,35 @@ def _timestamp(now: float | None) -> float:
 
 
 def _row_to_job(row: sqlite3.Row) -> dict[str, Any]:
+    data = dict(row)
     return {
-        "id": row["id"],
-        "incident_id": row["incident_id"],
-        "idempotency_key": row["idempotency_key"],
-        "payload_hash": row["payload_hash"],
-        "payload": json.loads(row["payload_json"]),
-        "payload_json": row["payload_json"],
-        "status": row["status"],
-        "fence_token": row["fence_token"],
-        "worker_id": row["worker_id"],
-        "attempts": row["attempts"],
-        "lease_until": row["lease_until"],
-        "receipt": json.loads(row["receipt_json"]) if row["receipt_json"] is not None else None,
-        "error": row["error"],
-        "created_at": row["created_at"],
-        "updated_at": row["updated_at"],
+        "id": data["id"],
+        "incident_id": data["incident_id"],
+        "idempotency_key": data["idempotency_key"],
+        "payload_hash": data["payload_hash"],
+        "payload": json.loads(data["payload_json"]),
+        "payload_json": data["payload_json"],
+        "status": data["status"],
+        "fence_token": data["fence_token"],
+        "worker_id": data["worker_id"],
+        "attempts": data["attempts"],
+        "lease_until": data["lease_until"],
+        "receipt": json.loads(data["receipt_json"]) if data["receipt_json"] is not None else None,
+        "error": data["error"],
+        "created_at": data["created_at"],
+        "updated_at": data["updated_at"],
     }
 
 
 def _row_to_receipt(row: sqlite3.Row) -> dict[str, Any]:
+    data = dict(row)
     return {
-        "incident_id": row["incident_id"],
-        "idempotency_key": row["idempotency_key"],
-        "payload_hash": row["payload_hash"],
-        "fence_token": row["fence_token"],
-        "receipt": json.loads(row["receipt_json"]),
-        "created_at": row["created_at"],
+        "incident_id": data["incident_id"],
+        "idempotency_key": data["idempotency_key"],
+        "payload_hash": data["payload_hash"],
+        "fence_token": data["fence_token"],
+        "receipt": json.loads(data["receipt_json"]),
+        "created_at": data["created_at"],
     }
 
 
@@ -63,7 +81,7 @@ class OutboxStore:
     """Shared SQLite WAL transactional outbox and durable action receipt store."""
 
     def __init__(self, path: Path | str) -> None:
-        self.path = Path(path)
+        self.path = _validate_sqlite_path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         for attempt in range(5):
             try:
@@ -107,7 +125,8 @@ class OutboxStore:
 
     @contextmanager
     def connection(self, write: bool = False) -> Iterator[sqlite3.Connection]:
-        connection = sqlite3.connect(self.path, timeout=10, isolation_level=None)
+        db_file = _validate_sqlite_path(self.path)
+        connection = sqlite3.connect(os.fspath(db_file), timeout=10, isolation_level=None, uri=False)
         connection.row_factory = sqlite3.Row
         try:
             connection.execute("PRAGMA foreign_keys = ON")

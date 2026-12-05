@@ -11,14 +11,14 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import http.client
+import ipaddress
 import json
 import os
 import re
 import subprocess
 import sys
-import urllib.error
 import urllib.parse
-import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -31,14 +31,9 @@ if str(_SRC_DIR) not in sys.path:
 from cha_bagan.adapters.driving.api.webhooks import extract_k8s_yaml_diffs
 
 _SAFE_GIT_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/~^-]{0,127}$")
+_SAFE_HOST_RE = re.compile(r"^[a-z0-9._:-]{1,253}$")
 _YAML_SUFFIXES = (".yaml", ".yml")
-
-
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        raise urllib.error.HTTPError(req.full_url, code, f"Redirect ({code}) refused", headers, fp)
-
-    http_error_301 = http_error_302 = http_error_303 = http_error_307 = http_error_308 = redirect_request
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
 def _validate_ref(ref: str, label: str) -> str:
@@ -129,30 +124,77 @@ def collect_git_yaml_changes(
     return events
 
 
-def _post_change(api_url: str, payload: dict[str, Any], token: str | None = None, timeout: float = 10.0) -> tuple[int, dict]:
-    target = f"{api_url.rstrip('/')}/changes"
-    parts = urllib.parse.urlsplit(target)
+def _allowed_api_hosts() -> frozenset[str]:
+    allowed = set(_LOOPBACK_HOSTS)
+    env_hosts = os.environ.get("CHA_BAGAN_ALLOWED_API_HOSTS", "")
+    for item in env_hosts.split(","):
+        cleaned = item.strip().lower()
+        if cleaned and _SAFE_HOST_RE.fullmatch(cleaned):
+            allowed.add(cleaned)
+    env_url = os.environ.get("CHA_BAGAN_API_URL", "").strip()
+    if env_url:
+        env_host = (urllib.parse.urlsplit(env_url).hostname or "").lower()
+        if env_host and _SAFE_HOST_RE.fullmatch(env_host):
+            allowed.add(env_host)
+    return frozenset(allowed)
+
+
+def _validate_target_endpoint(api_url: str, *, token: str | None) -> tuple[str, str, int, str]:
+    parts = urllib.parse.urlsplit(api_url.strip())
     scheme = parts.scheme.lower()
     host = (parts.hostname or "").lower()
-    if scheme not in {"http", "https"} or not host:
-        raise RuntimeError(f"Refusing non-HTTP(S) URL: {target!r}")
-    if token and scheme == "http" and host not in {"127.0.0.1", "localhost", "::1"}:
+    if scheme not in {"http", "https"} or not host or not _SAFE_HOST_RE.fullmatch(host):
+        raise RuntimeError(f"Refusing non-HTTP(S) or invalid URL: {api_url!r}")
+    if parts.username or parts.password or parts.query or parts.fragment:
+        raise RuntimeError("API URL must not contain credentials, query parameters, or fragments.")
+    if token and scheme == "http" and host not in _LOOPBACK_HOSTS:
         raise RuntimeError(f"Refusing to send Bearer token over cleartext HTTP to non-loopback host {host!r}; use https://.")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is not None and (ip.is_link_local or ip.is_multicast or ip.is_unspecified):
+        raise RuntimeError(f"Refusing link-local/metadata IP host: {host!r}")
+    allowed = {h: h for h in _allowed_api_hosts()}
+    if host not in allowed:
+        raise RuntimeError(
+            f"Host {host!r} is not in allowed API hosts {sorted(allowed)}; "
+            "configure CHA_BAGAN_API_URL or CHA_BAGAN_ALLOWED_API_HOSTS."
+        )
+    safe_host = allowed[host]
+    try:
+        port = parts.port or (443 if scheme == "https" else 80)
+    except ValueError as exc:
+        raise RuntimeError(f"Invalid port in API URL: {api_url!r}") from exc
+    if not (1 <= port <= 65535):
+        raise RuntimeError(f"Port out of range in API URL: {port}")
+    base_path = parts.path.rstrip("/")
+    if ".." in base_path.split("/"):
+        raise RuntimeError("API URL path must not contain '..'.")
+    return scheme, safe_host, port, f"{base_path}/changes"
+
+
+def _post_change(api_url: str, payload: dict[str, Any], token: str | None = None, timeout: float = 10.0) -> tuple[int, dict]:
+    scheme, host, port, path = _validate_target_endpoint(api_url, token=token)
     data = json.dumps(payload, allow_nan=False).encode("utf-8")
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    req = urllib.request.Request(target, data=data, headers=headers, method="POST")
-    opener = urllib.request.build_opener(_NoRedirectHandler())
+    conn_cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+    conn = conn_cls(host, port, timeout=timeout)
     try:
-        with opener.open(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8")
-            return resp.status, json.loads(raw) if raw.strip() else {}
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"POST {target} failed ({exc.code}): {body}") from exc
-    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
-        raise RuntimeError(f"POST {target} failed: {exc}") from exc
+        conn.request("POST", path, body=data, headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8", errors="replace")
+        if 300 <= resp.status < 400:
+            raise RuntimeError(f"POST {scheme}://{host}:{port}{path} redirect ({resp.status}) refused")
+        if resp.status >= 400:
+            raise RuntimeError(f"POST {scheme}://{host}:{port}{path} failed ({resp.status}): {raw}")
+        return resp.status, json.loads(raw) if raw.strip() else {}
+    except (http.client.HTTPException, OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"POST {scheme}://{host}:{port}{path} failed: {exc}") from exc
+    finally:
+        conn.close()
 
 
 def main(argv: list[str] | None = None) -> int:

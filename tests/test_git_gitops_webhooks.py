@@ -511,6 +511,16 @@ def test_webhook_edge_cases_force_push_pr_argocd_fallback_and_configs(tmp_path: 
     )
     assert store.mark_change_synced("release-1", "2026-12-05T04:00:00+00:00") == []
 
-    # Security regression: cleartext HTTP Bearer token to non-loopback host refused
+    # Security regression: cleartext HTTP Bearer token, link-local SSRF, and unapproved host refused
     with pytest.raises(RuntimeError, match="cleartext HTTP"):
         sync_git_changes._post_change("http://ops.example.com:8000", {"object_kind": "X", "object_name": "Y"}, token="secret")
+    with pytest.raises(RuntimeError, match="link-local|metadata"):
+        sync_git_changes._post_change("https://169.254.169.254", {"object_kind": "X", "object_name": "Y"})
+    with pytest.raises(RuntimeError, match="not in allowed API hosts"):
+        sync_git_changes._post_change("https://evil.example.com", {"object_kind": "X", "object_name": "Y"})
+
+    # Security regression: OutboxStore rejects SQLite URI connection-string injection
+    from cha_bagan.adapters.driven.persistence.outbox_store import OutboxStore
+
+    with pytest.raises(ValueError, match="Unsafe SQLite"):
+        OutboxStore("file:/tmp/pwn.db?mode=rwc")

@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta
 from hashlib import sha256
+from math import isclose
 from pathlib import Path
 from random import Random
 
@@ -60,7 +61,7 @@ def _rate_rows(
     """Generate 100 req/s rows over the requested second offsets."""
     rows: list[list] = []
     for second in seconds:
-        if error_pct == 14.2:
+        if isclose(error_pct, 14.2):
             rate = 14 + int(second % 5 == 4)
         else:
             rate = round(error_pct)

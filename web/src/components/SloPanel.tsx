@@ -210,7 +210,7 @@ export function SloPanel({
         <label htmlFor="objective">Compare objective (%)</label>
         <input id="objective" type="number" min="0.01" max="99.99" step="0.01" value={objective}
           onChange={(event) => onObjectiveChange(event.target.value)} required />
-        <button className="control compact" disabled={busy}>Recompute</button>
+        <button type="submit" className="control compact" disabled={busy}>Recompute</button>
         {recomputed && <button type="button" className="control compact" onClick={onResetRecompute}>Reset to original</button>}
       </form>
       <span className="muted" style={{ fontSize: 12.5 }}>

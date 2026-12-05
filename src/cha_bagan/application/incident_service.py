@@ -448,10 +448,9 @@ class IncidentService:
     ) -> dict:
         if decision not in ("confirm", "correct"):
             raise CommandError("INVALID_DECISION", f"Unsupported attribution review decision: {decision}.", 422)
-        saved_correction: dict | None = None
+        captured_corrections: list[dict] = []
 
         def apply(incident: dict, events: list[dict]) -> dict:
-            nonlocal saved_correction
             prior = dict(incident["attributed_cause"])
             if decision == "confirm":
                 incident["review_status"] = "CONFIRMED"
@@ -475,11 +474,11 @@ class IncidentService:
                 updated["operator_rationale"] = rationale
                 incident["attributed_cause"] = updated
                 incident["review_status"] = "CORRECTED"
-                saved_correction = {
+                captured_corrections.append({
                     "incident_id": incident_id, "dataset_id": incident["provenance"]["dataset_id"],
                     "actor": actor, "rationale": rationale, "before": prior, "after": updated,
                     "timestamp": incident["updated_at"],
-                }
+                })
                 record(incident, events, "attribution_corrected", actor, rationale=rationale, override=override_fields)
 
                 if incident["status"] not in ("EXECUTING", "VERIFYING", "RESOLVED"):
@@ -527,8 +526,8 @@ class IncidentService:
             return _public(incident)
 
         result = self.store.mutate(incident_id, apply)
-        if saved_correction is not None:
-            self.store.save_correction(saved_correction)
+        for correction in captured_corrections:
+            self.store.save_correction(correction)
         return result
 
     def trajectory(self, incident_id: str) -> list[dict]:
@@ -546,10 +545,9 @@ class IncidentService:
 
     def edit_plan(self, incident_id: str, actor: str, role: str, rationale: str,
                   step_updates: list[dict] | None = None, diff_updates: list[dict] | None = None) -> dict:
-        saved_correction: dict | None = None
+        captured_corrections: list[dict] = []
 
         def apply(incident: dict, events: list[dict]) -> dict:
-            nonlocal saved_correction
             if incident["plan"] is None or incident["status"] in ("EXECUTING", "VERIFYING", "RESOLVED"):
                 raise CommandError("INVALID_STATE_TRANSITION", "Plan can only be edited before execution.")
             if incident["approval"] is not None:
@@ -589,13 +587,13 @@ class IncidentService:
             except (TypeError, ValueError) as err:
                 raise CommandError("INVALID_PLAN_EDIT", str(err), 422) from err
             incident["plan"] = updated_plan
-            saved_correction = {"incident_id": incident_id, "kind": "plan_edit", **correction}
+            captured_corrections.append({"incident_id": incident_id, "kind": "plan_edit", **correction})
             record(incident, events, "plan_edited", actor, role=role, rationale=rationale)
             return _public(incident)
 
         result = self.store.mutate(incident_id, apply)
-        if saved_correction is not None:
-            self.store.save_correction(saved_correction)
+        for correction in captured_corrections:
+            self.store.save_correction(correction)
         return result
 
     def takeover(self, incident_id: str, actor: str, role: str, rationale: str) -> dict:

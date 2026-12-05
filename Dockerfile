@@ -13,7 +13,7 @@ COPY config ./config
 COPY fixtures ./fixtures
 COPY web/dist ./web/dist
 
-RUN uv sync --frozen --no-dev \
+RUN uv sync --frozen --no-dev --no-build \
     && useradd --create-home --uid 10001 appuser \
     && mkdir -p /var/lib/cha-bagan \
     && chown -R appuser:appuser /app /opt/venv /var/lib/cha-bagan
