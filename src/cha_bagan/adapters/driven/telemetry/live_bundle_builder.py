@@ -8,6 +8,10 @@ from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from typing import Any
 
+from cha_bagan.adapters.driven.telemetry.fixture_catalog import (
+    parse_compact_observations,
+    parse_time,
+)
 from cha_bagan.adapters.driven.telemetry.live_query_adapters import (
     normalize_otel_id,
     normalize_semconv_labels,
@@ -797,6 +801,100 @@ def build_bundle_from_correlated(
     )
 
 
+_COMPACT_BLOCKS: tuple[tuple[str, str], ...] = (
+    ("metric", "metric_series"),
+    ("log", "log_lines"),
+    ("trace", "trace_spans"),
+    ("change", "config_revisions"),
+)
+_OTLP_TOP_KEYS = frozenset({"resourceSpans", "resourceMetrics", "resourceLogs"})
+_MAX_COMPACT_OBSERVATIONS = 100_000
+
+
+def _build_bundle_from_compact_dataset(
+    payload: dict[str, Any],
+    changes: list[dict[str, Any]] | None,
+    *,
+    service: str | None,
+    title: str | None,
+) -> FixtureBundle:
+    """Parse CHA-BAGAN compact telemetry JSON (`window` + `request_observations` + evidence blocks)."""
+    window = payload.get("window")
+    req_block = payload.get("request_observations")
+    if not isinstance(window, dict) or not isinstance(req_block, dict):
+        raise TypeError("Compact telemetry JSON requires 'window' and 'request_observations' objects.")
+    raw_rows = req_block.get("rows")
+    if not isinstance(raw_rows, list) or len(raw_rows) > _MAX_COMPACT_OBSERVATIONS:
+        raise ValueError(f"Compact 'request_observations.rows' must be a list of at most {_MAX_COMPACT_OBSERVATIONS} rows.")
+    start_dt = parse_time(str(window.get("start") or ""))
+    end_dt = parse_time(str(window.get("end") or ""))
+    if start_dt >= end_dt:
+        raise ValueError("Compact telemetry window end must follow start.")
+
+    records: dict[str, list[dict[str, Any]]] = {}
+    for kind, block_key in _COMPACT_BLOCKS:
+        raw_items = payload.get(block_key)
+        if raw_items is None:
+            records[kind] = []
+            continue
+        if not isinstance(raw_items, list):
+            raise TypeError(f"Compact telemetry '{block_key}' must be a list.")
+        cleaned_items: list[dict[str, Any]] = []
+        for idx, item in enumerate(raw_items[:MAX_OTLP_RECORDS], 1):
+            if not isinstance(item, dict):
+                raise TypeError(f"Compact telemetry '{block_key}[{idx - 1}]' must be an object.")
+            rec = _sanitize_value(item)
+            if not isinstance(rec.get("id"), str) or not rec["id"].strip():
+                rec["id"] = _stable_id(kind[:3].upper(), f"compact:{block_key}:{idx}", idx)
+            if kind == "change":
+                rec = _normalize_change_record(rec)
+            cleaned_items.append(rec)
+        records[kind] = cleaned_items
+
+    if changes:
+        seen_ids = {item.get("id") for item in records["change"] if item.get("id")}
+        for ch in changes[:200]:
+            if not isinstance(ch, dict):
+                continue
+            norm = _normalize_change_record(ch)
+            if norm["id"] not in seen_ids:
+                seen_ids.add(norm["id"])
+                records["change"].append(norm)
+
+    # Infer service: prefer caller-specified service if present in observations, else most common observation service.
+    temp_obs = parse_compact_observations(payload, "otlp_direct", "UPLOAD")
+    obs_services: dict[str, int] = {}
+    for row in temp_obs:
+        obs_services[row.service] = obs_services.get(row.service, 0) + 1
+    if service and _SERVICE_NAME_RE.fullmatch(service) and (not obs_services or service in obs_services):
+        target_service = service
+    elif obs_services:
+        target_service = max(obs_services.items(), key=lambda item: item[1])[0]
+    else:
+        target_service = service or "payments-api"
+    if not _SERVICE_NAME_RE.fullmatch(target_service):
+        raise ValueError("service must match ^[A-Za-z0-9._-]{1,64}$.")
+
+    dataset_id = f"UPLOAD-{target_service}"
+    observations = parse_compact_observations(payload, "otlp_direct", dataset_id)
+    return _finalize_bundle(
+        service=target_service,
+        source_profile="otlp_direct",
+        start_dt=start_dt,
+        end_dt=end_dt,
+        observations=observations,
+        records=records,
+        correlated={
+            "adapter_status": {"compact_upload": "ok"},
+            "degraded_mode": False,
+            "gap_codes": [],
+            "deployment_scope": {},
+        },
+        title=title or f"Uploaded Telemetry · {target_service}",
+        request_counts=None,
+    )
+
+
 def build_bundle_from_otlp(
     payload: dict[str, Any],
     changes: list[dict[str, Any]] | None = None,
@@ -805,7 +903,17 @@ def build_bundle_from_otlp(
     title: str | None = None,
     now_epoch: float | None = None,
 ) -> FixtureBundle:
-    """Parse standard OTLP/HTTP JSON directly into a domain FixtureBundle."""
+    """Parse standard OTLP/HTTP JSON or CHA-BAGAN compact telemetry JSON directly into a FixtureBundle."""
+    if not isinstance(payload, dict):
+        raise TypeError("Telemetry payload must be a JSON object.")
+    if "request_observations" in payload and "window" in payload:
+        return _build_bundle_from_compact_dataset(payload, changes, service=service, title=title)
+    if not (_OTLP_TOP_KEYS & set(payload)):
+        raise ValueError(
+            "Unsupported telemetry JSON format: provide standard OTLP/HTTP JSON "
+            "(resourceSpans, resourceMetrics, or resourceLogs) or CHA-BAGAN compact telemetry JSON "
+            "(window + request_observations)."
+        )
     parsed = parse_otlp_http_payload(payload, default_service=service or "payments-api", now_epoch=now_epoch)
     target_service = service or parsed["service"]
     return build_bundle_from_correlated(

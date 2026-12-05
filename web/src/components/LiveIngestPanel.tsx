@@ -165,6 +165,7 @@ export function LiveIngestPanel({
   const [lookbackMin, setLookbackMin] = useState(15);
   const [includeChange, setIncludeChange] = useState(false);
   const [otlpText, setOtlpText] = useState("");
+  const [uploadedFile, setUploadedFile] = useState<{ name: string; size: number; payload: Record<string, unknown> } | null>(null);
   const [sample, setSample] = useState<{ text: string; service: string; change: Record<string, unknown> } | null>(null);
   const [parseError, setParseError] = useState("");
   const fileRef = useRef<HTMLInputElement | null>(null);
@@ -182,6 +183,7 @@ export function LiveIngestPanel({
 
   function loadSample() {
     setParseError("");
+    setUploadedFile(null);
     const sampleService = service.trim() || "payments-api";
     const generated = buildSampleOtlpOutage(sampleService, peer.trim() || "ledger-service");
     const text = JSON.stringify(generated.otlp, null, 2);
@@ -193,8 +195,8 @@ export function LiveIngestPanel({
   function handleFileUpload(file: File | undefined) {
     if (!file) return;
     setParseError("");
-    if (file.size > 2 * 1024 * 1024) {
-      setParseError("File exceeds 2 MiB OTLP ingest limit.");
+    if (file.size > 8 * 1024 * 1024) {
+      setParseError("File exceeds 8 MiB telemetry ingest limit.");
       return;
     }
     readerRef.current?.abort();
@@ -203,8 +205,34 @@ export function LiveIngestPanel({
     reader.onload = () => {
       if (readerRef.current !== reader) return;
       readerRef.current = null;
-      setOtlpText(String(reader.result ?? ""));
-      setSample(null);
+      const text = String(reader.result ?? "");
+      try {
+        const parsed = JSON.parse(text);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          setParseError("Uploaded JSON file must contain a JSON object.");
+          return;
+        }
+        const obj = parsed as Record<string, unknown>;
+        const hasOtlp = "resourceSpans" in obj || "resourceMetrics" in obj || "resourceLogs" in obj;
+        const hasCompact = "request_observations" in obj && "window" in obj;
+        if (!hasOtlp && !hasCompact) {
+          setParseError(
+            "Unsupported JSON format. Upload standard OTLP JSON (resourceSpans/resourceMetrics/resourceLogs) or CHA-BAGAN compact dataset JSON (window + request_observations).",
+          );
+          return;
+        }
+        setSample(null);
+        setIncludeChange(false);
+        if (text.length > 200_000) {
+          setUploadedFile({ name: file.name, size: file.size, payload: obj });
+          setOtlpText("");
+        } else {
+          setUploadedFile(null);
+          setOtlpText(text);
+        }
+      } catch {
+        setParseError("Selected file is not valid JSON.");
+      }
     };
     reader.onerror = () => {
       if (readerRef.current !== reader) return;
@@ -233,22 +261,28 @@ export function LiveIngestPanel({
   function submitDirect(event: React.FormEvent) {
     event.preventDefault();
     setParseError("");
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(otlpText);
-    } catch {
-      setParseError("Paste valid OTLP/HTTP JSON (`resourceSpans`, `resourceMetrics`, or `resourceLogs`) or click Load sample.");
-      return;
-    }
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      setParseError("OTLP payload must be a JSON object.");
-      return;
+    let obj: Record<string, unknown>;
+    if (uploadedFile) {
+      obj = uploadedFile.payload;
+    } else {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(otlpText);
+      } catch {
+        setParseError("Paste valid OTLP/HTTP JSON (`resourceSpans`, `resourceMetrics`, or `resourceLogs`) or upload a `.compact.json` dataset.");
+        return;
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        setParseError("Telemetry payload must be a JSON object.");
+        return;
+      }
+      obj = parsed as Record<string, unknown>;
     }
     const cleanService = service.trim() || "payments-api";
     onIngestOtlp({
       service: cleanService,
-      title: title.trim() || `OTLP Ingest · ${cleanService}`,
-      otlp: parsed as Record<string, unknown>,
+      title: title.trim() || (uploadedFile ? `Uploaded · ${uploadedFile.name}` : `OTLP Ingest · ${cleanService}`),
+      otlp: obj,
       ...(isSample ? { source: "synthetic" as const, ...(includeChange ? { changes: [sample.change] } : {}) } : {}),
     });
   }
@@ -354,25 +388,34 @@ export function LiveIngestPanel({
           </label>}
         </div>
 
-        <label className="ingest-textarea-label">
-          <span>OTLP/HTTP JSON payload (<code>resourceSpans</code> / <code>resourceMetrics</code> / <code>resourceLogs</code>)</span>
-          <textarea
-            rows={8}
-            value={otlpText}
-            onChange={(e) => { setOtlpText(e.target.value); setIncludeChange(false); }}
-            placeholder='{"resourceSpans":[...],"resourceMetrics":[...],"resourceLogs":[...]}'
-            spellCheck={false}
-          />
-        </label>
+        {uploadedFile ? (
+          <div className="readout mono" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
+            <span>
+              Loaded file: <strong>{uploadedFile.name}</strong> ({(uploadedFile.size / (1024 * 1024)).toFixed(2)} MB) · ready to analyze
+            </span>
+            <button type="button" className="control compact" onClick={() => setUploadedFile(null)}>Clear file</button>
+          </div>
+        ) : (
+          <label className="ingest-textarea-label">
+            <span>OTLP/HTTP JSON or CHA-BAGAN compact dataset JSON (<code>resourceSpans</code> / <code>request_observations</code>)</span>
+            <textarea
+              rows={8}
+              value={otlpText}
+              onChange={(e) => { setOtlpText(e.target.value); setIncludeChange(false); }}
+              placeholder='{"resourceSpans":[...],"resourceMetrics":[...],"resourceLogs":[...]}'
+              spellCheck={false}
+            />
+          </label>
+        )}
 
         {parseError && <p className="guard-alert severe" role="alert">{parseError}</p>}
 
         <div className="decision-actions">
-          <button type="submit" className="control primary" disabled={busy || !otlpText.trim()}>
+          <button type="submit" className="control primary" disabled={busy || (!uploadedFile && !otlpText.trim())}>
             <PlayIcon size={13} />
-            <span>{busy ? "Analyzing…" : isSample ? "Analyze synthetic OTLP sample" : "Ingest OTLP & analyze"}</span>
+            <span>{busy ? "Analyzing…" : isSample ? "Analyze synthetic OTLP sample" : "Ingest telemetry & analyze"}</span>
           </button>
-          <span className="muted mono" style={{ alignSelf: "center" }}>POST /incidents/ingest/otlp · max 2 MiB</span>
+          <span className="muted mono" style={{ alignSelf: "center" }}>POST /incidents/ingest/otlp · OTLP or compact JSON · max 8 MiB</span>
         </div>
       </form>
       </div>
