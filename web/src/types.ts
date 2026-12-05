@@ -100,6 +100,7 @@ export type Slo = {
   sli: {
     service: string; window: string; window_start: string; window_end: string; objective: number;
     raw: Population; edge: Population; metric_edge: Population | null; unique_excluded: number;
+    measurement_basis?: "observed_counters" | "counters_unavailable" | "sampled_observations" | "request_observations";
     canary_health?: Population;
     rate_limit_shed?: { count: number; share: number };
     latency?: LatencySli;
@@ -178,6 +179,8 @@ export type Incident = Slo & {
   };
   approval: null | { actor: string; decision: string };
   recovery: null | {
+    pending?: boolean;
+    trusted_telemetry?: boolean;
     verified: boolean; cause_removed: boolean; symptom_resolved: boolean;
     post_action_observations: boolean; availability: number | null; observed_requests: number;
     hold_satisfied?: boolean; hold_elapsed_seconds?: number;
@@ -190,6 +193,15 @@ export type Incident = Slo & {
 export type Event = {
   sequence: number; event_type: string; actor: string; timestamp: string; details: { receipt_id?: string };
 };
+
+export function canVerifyRecovery(incident: Incident) {
+  const recovery = incident.recovery;
+  const live = ["live_otel", "otlp_direct", "synthetic_otlp"].includes(incident.provenance.source_profile ?? "");
+  if (incident.status === "ESCALATED") {
+    return Boolean(live && recovery && !recovery.trusted_telemetry && !recovery.hold_satisfied);
+  }
+  return incident.status === "VERIFYING" && (!recovery || recovery.pending || (live && !recovery.trusted_telemetry));
+}
 export type Dataset = { id: string; title: string };
 export type Receipt = {
   receipt_id: string;

@@ -1,3 +1,11 @@
+x-api-reasoning: &api-reasoning
+  CHA_BAGAN_REASONING_ADAPTER: ${CHA_BAGAN_REASONING_ADAPTER:-rules}
+  CHA_BAGAN_LLM_PROVIDER: ${CHA_BAGAN_LLM_PROVIDER:-openai_compat}
+  CHA_BAGAN_LLM_API_KEY: ${CHA_BAGAN_LLM_API_KEY:-}
+  CHA_BAGAN_LLM_BASE_URL: ${CHA_BAGAN_LLM_BASE_URL:-}
+  CHA_BAGAN_LLM_MODEL: ${CHA_BAGAN_LLM_MODEL:-gpt-5.6-terra}
+  CHA_BAGAN_LLM_TIMEOUT_SECONDS: ${CHA_BAGAN_LLM_TIMEOUT_SECONDS:-30}
+
 services:
   haproxy:
     image: haproxy:2.9-alpine
@@ -32,9 +40,13 @@ services:
       - --port
       - "8765"
     environment:
+      <<: *api-reasoning
       CHA_BAGAN_DB: /var/lib/cha-bagan/ops.sqlite
-      CHA_BAGAN_REASONING_ADAPTER: rules
       CHA_BAGAN_DISPATCH_MODE: async
+      CHA_BAGAN_TELEMETRY_MODE: ${CHA_BAGAN_TELEMETRY_MODE:-live}
+      CHA_BAGAN_PROMETHEUS_URL: ${CHA_BAGAN_PROMETHEUS_URL:-http://prometheus:9090}
+      CHA_BAGAN_LOKI_URL: ${CHA_BAGAN_LOKI_URL:-http://loki:3100}
+      CHA_BAGAN_TEMPO_URL: ${CHA_BAGAN_TEMPO_URL:-http://tempo:3200}
       CHA_BAGAN_API_TOKEN: ${CHA_BAGAN_API_TOKEN:-}
       CHA_BAGAN_GITHUB_WEBHOOK_SECRET: ${CHA_BAGAN_GITHUB_WEBHOOK_SECRET:-}
       CHA_BAGAN_ARGOCD_WEBHOOK_SECRET: ${CHA_BAGAN_ARGOCD_WEBHOOK_SECRET:-}
@@ -51,6 +63,7 @@ services:
       - ../uv.lock:/app/uv.lock:ro
       - cha_bagan_data:/var/lib/cha-bagan
     networks:
+      - default
       - backend
     cap_drop:
       - ALL
@@ -82,9 +95,13 @@ services:
       - --port
       - "8765"
     environment:
+      <<: *api-reasoning
       CHA_BAGAN_DB: /var/lib/cha-bagan/ops.sqlite
-      CHA_BAGAN_REASONING_ADAPTER: rules
       CHA_BAGAN_DISPATCH_MODE: async
+      CHA_BAGAN_TELEMETRY_MODE: ${CHA_BAGAN_TELEMETRY_MODE:-live}
+      CHA_BAGAN_PROMETHEUS_URL: ${CHA_BAGAN_PROMETHEUS_URL:-http://prometheus:9090}
+      CHA_BAGAN_LOKI_URL: ${CHA_BAGAN_LOKI_URL:-http://loki:3100}
+      CHA_BAGAN_TEMPO_URL: ${CHA_BAGAN_TEMPO_URL:-http://tempo:3200}
       CHA_BAGAN_API_TOKEN: ${CHA_BAGAN_API_TOKEN:-}
       CHA_BAGAN_GITHUB_WEBHOOK_SECRET: ${CHA_BAGAN_GITHUB_WEBHOOK_SECRET:-}
       CHA_BAGAN_ARGOCD_WEBHOOK_SECRET: ${CHA_BAGAN_ARGOCD_WEBHOOK_SECRET:-}
@@ -101,6 +118,7 @@ services:
       - ../uv.lock:/app/uv.lock:ro
       - cha_bagan_data:/var/lib/cha-bagan
     networks:
+      - default
       - backend
     cap_drop:
       - ALL

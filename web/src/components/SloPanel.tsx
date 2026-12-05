@@ -72,7 +72,11 @@ export function SloPanel({
     <div className="section-head">
       <div>
         <h2 id="slo-heading">SLO &amp; burn rate</h2>
-        <p>Customer-facing edge SLI with exclusions isolated, multi-window burn tiers, and projected error budget.</p>
+        <p>{sli.measurement_basis === "sampled_observations"
+          ? "Rates describe the uploaded sample. Burn paging needs request counters."
+          : sli.measurement_basis === "counters_unavailable"
+            ? "Request counters with a measured interval are unavailable. Traces and logs remain visible as evidence."
+            : "Customer-facing edge SLI with exclusions isolated, multi-window burn tiers, and projected error budget."}</p>
       </div>
       <span className={page ? "tag severe" : "tag"}>{page ? "Page fired" : "No page"}</span>
     </div>

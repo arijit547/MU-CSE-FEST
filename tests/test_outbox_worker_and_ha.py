@@ -678,10 +678,16 @@ def test_haproxy_and_docker_compose_ha_security_hardening():
         assert "ALL" in svc.get("cap_drop", []), svc_name
         assert "no-new-privileges:true" in svc.get("security_opt", []), svc_name
 
-    for svc_name in ("api-1", "api-2", "worker"):
+    for svc_name in ("api-1", "api-2"):
         svc = services[svc_name]
-        assert svc.get("networks") == ["backend"], svc_name
+        assert not svc.get("ports"), svc_name
+        assert set(svc.get("networks", [])) == {"default", "backend"}, svc_name
         assert expected_ro_mounts <= set(svc.get("volumes", [])), svc_name
+
+    worker_svc = services["worker"]
+    assert not worker_svc.get("ports")
+    assert worker_svc.get("networks") == ["backend"]
+    assert expected_ro_mounts <= set(worker_svc.get("volumes", []))
 
     worker_cmd = services["worker"]["command"]
     assert "cha-bagan" in worker_cmd and "worker" in worker_cmd

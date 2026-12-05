@@ -33,6 +33,8 @@ data:
           {
             "app_name": {{ default "" .app.metadata.name | toJson }},
             "namespace": {{ default "default" .app.spec.destination.namespace | toJson }},
+            "cluster": {{ default .app.spec.destination.server .app.spec.destination.name | toJson }},
+            "environment": {{ if .app.metadata.labels }}{{ default "" (index .app.metadata.labels "environment") | toJson }}{{ else }}""{{ end }},
             "revision": {{ default "" .app.status.operationState.syncResult.revision | toJson }},
             "synced_at": {{ default "" .app.status.operationState.finishedAt | toJson }},
             "sync_status": {{ default "Succeeded" .app.status.operationState.phase | toJson }},

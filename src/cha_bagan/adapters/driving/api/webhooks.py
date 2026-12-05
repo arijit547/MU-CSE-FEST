@@ -131,6 +131,10 @@ def _diff_mapping(
 ) -> None:
     if depth > _MAX_DIFF_DEPTH or len(out) >= _MAX_DIFF_FIELDS:
         return
+    if before is None and isinstance(after, (dict, list)):
+        before = type(after)()
+    if after is None and isinstance(before, (dict, list)):
+        after = type(before)()
     if isinstance(before, dict) and isinstance(after, dict):
         keys = sorted(set(before) | set(after), key=lambda k: (type(k).__name__, str(k)))
         for key in keys:
@@ -150,27 +154,16 @@ def _diff_mapping(
             b_item = before[idx] if idx < len(before) else None
             a_item = after[idx] if idx < len(after) else None
             path = f"{prefix}[{idx}]"
-            if isinstance(b_item, dict) and isinstance(a_item, dict):
-                _diff_mapping(b_item, a_item, path, out, depth=depth + 1)
-            elif (_is_scalar(b_item) or b_item is None) and (_is_scalar(a_item) or a_item is None):
-                if b_item == a_item:
-                    continue
-                out.append(
-                    {
-                        "field": path,
-                        "previous_value": _to_safe_scalar(b_item) if b_item is not None else "",
-                        "current_value": _to_safe_scalar(a_item) if a_item is not None else "",
-                    }
-                )
+            _diff_mapping(b_item, a_item, path, out, depth=depth + 1)
         return
     if (_is_scalar(before) or before is None) and (_is_scalar(after) or after is None):
-        if before == after:
+        if type(before) is type(after) and before == after:
             return
         out.append(
             {
                 "field": prefix,
-                "previous_value": _to_safe_scalar(before) if before is not None else "",
-                "current_value": _to_safe_scalar(after) if after is not None else "",
+                "previous_value": _to_safe_scalar(before) if before is not None else None,
+                "current_value": _to_safe_scalar(after) if after is not None else None,
             }
         )
 
@@ -319,7 +312,6 @@ def parse_github_webhook(event_type: str, payload: dict[str, Any]) -> dict[str, 
             "author": author,
             "committed_at": committed_at,
             "merged_at": committed_at,
-            "synced_at": committed_at,
             "source": "git",
             **({"history_rewritten": True} if history_rewritten else {}),
             **({"repository": repo_name} if repo_name else {}),
@@ -371,7 +363,6 @@ def parse_github_webhook(event_type: str, payload: dict[str, Any]) -> dict[str, 
                                 "author": c_author,
                                 "committed_at": c_ts,
                                 "merged_at": c_ts,
-                                "synced_at": c_ts,
                                 "object_kind": kind,
                                 "object_name": name,
                                 "file": safe_path,
@@ -401,7 +392,6 @@ def parse_github_webhook(event_type: str, payload: dict[str, Any]) -> dict[str, 
             "merger": merger,
             "committed_at": committed_at,
             "merged_at": merged_at,
-            "synced_at": merged_at,
             "source": "git",
             **({"repository": repo_name} if repo_name else {}),
         }
@@ -441,6 +431,8 @@ def parse_argocd_webhook(payload: dict[str, Any]) -> dict[str, Any]:
         raise CommandError("INVALID_WEBHOOK_PAYLOAD", "Argo CD webhook payload must be a JSON object.", 422)
 
     app = payload.get("application") if isinstance(payload.get("application"), dict) else None
+    environment = payload.get("environment")
+    cluster = payload.get("cluster")
     if app is not None:
         meta = app.get("metadata") if isinstance(app.get("metadata"), dict) else {}
         spec = app.get("spec") if isinstance(app.get("spec"), dict) else {}
@@ -449,6 +441,9 @@ def parse_argocd_webhook(payload: dict[str, Any]) -> dict[str, Any]:
         sync_result = op_state.get("syncResult") if isinstance(op_state.get("syncResult"), dict) else {}
         sync_info = status.get("sync") if isinstance(status.get("sync"), dict) else {}
         dest = spec.get("destination") if isinstance(spec.get("destination"), dict) else {}
+        labels = meta.get("labels") if isinstance(meta.get("labels"), dict) else {}
+        environment = environment or labels.get("deployment.environment.name") or labels.get("environment")
+        cluster = cluster or dest.get("name") or dest.get("server")
 
         argocd_app = _sanitize_text(meta.get("name") or payload.get("app_name"), max_len=128) or "argocd-app"
         default_ns = _sanitize_text(dest.get("namespace") or meta.get("namespace") or "default", max_len=64)
@@ -516,7 +511,9 @@ def parse_argocd_webhook(payload: dict[str, Any]) -> dict[str, Any]:
             }
         )
 
-    cleaned_fallbacks = [{k: v for k, v in item.items() if v is not None} for item in fallback_events]
+    scope = {key: _sanitize_text(value, max_len=128) for key, value in (("environment", environment), ("cluster", cluster))
+             if isinstance(value, str) and value.strip()}
+    cleaned_fallbacks = [{**{k: v for k, v in item.items() if v is not None}, **scope} for item in fallback_events]
     return {
         "commit_sha": commit_sha,
         "synced_at": synced_at,

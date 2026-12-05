@@ -96,8 +96,8 @@ class VerificationRequest(OperatorRequest):
 class ChangeFieldDiff(BaseModel):
     model_config = ConfigDict(allow_inf_nan=False)
     field: Name
-    previous_value: int | float | str | bool
-    current_value: int | float | str | bool
+    previous_value: int | float | str | bool | None
+    current_value: int | float | str | bool | None
 
 
 class ChangeEventRequest(BaseModel):
@@ -108,6 +108,10 @@ class ChangeEventRequest(BaseModel):
     host: Name | None = None
     service: ServiceName | None = None
     namespace: Name | None = None
+    environment: Name | None = None
+    cluster: Name | None = None
+    argocd_app: Name | None = None
+    repository: Name | None = None
     file: Name | None = None
     path: Name | None = None
     commit_sha: Name | None = None
@@ -146,6 +150,7 @@ class OtlpIngestRequest(BaseModel):
     service: ServiceName | None = None
     title: Name | None = None
     otlp: dict[str, Any]
+    source: Literal["otlp", "synthetic"] = "otlp"
     changes: list[ChangeEventRequest] | None = Field(default=None, max_length=100)
 
 
@@ -397,6 +402,7 @@ def build_http(commands: IncidentCommand, web_dir: Path, dashboard: DashboardQue
             service=body.service,
             title=body.title,
             changes=change_dicts,
+            source=body.source,
         )
 
     @app.get("/incidents")

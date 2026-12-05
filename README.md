@@ -118,12 +118,14 @@ npm.cmd run build --prefix web
 docker compose -f infra/docker-compose.ha.yml -f infra/docker-compose.observability.yml up -d --build
 ```
 
-If the HA and observability stacks are already running as separate Compose projects, start Grafana in the existing observability project and connect that Prometheus container to the HA project's backend network. Substitute the project names used on your machine. Repeat the network attachment after recreating Prometheus.
+If HA and observability already run as separate Compose projects, connect Prometheus, Loki, and Tempo to the HA project's backend network with the service names the APIs expect. Substitute your project names. Repeat each attachment after recreating that container.
 
 ```powershell
-docker compose -p infra -f infra/docker-compose.observability.yml up -d --no-deps prometheus grafana
-$prometheus = docker compose -p infra -f infra/docker-compose.observability.yml ps -q prometheus
-docker network connect cha-bagan-sse-demo_backend $prometheus
+docker compose -p infra -f infra/docker-compose.observability.yml up -d
+foreach ($service in 'prometheus', 'loki', 'tempo') {
+    $container = docker compose -p infra -f infra/docker-compose.observability.yml ps -q $service
+    docker network connect --alias $service cha-bagan-sse-demo_backend $container
+}
 ```
 
 For a standalone API on port `8765`, the API must be reachable from Docker at `host.docker.internal:8765`. Select **Standalone** in Grafana. Choose an instance or leave **All** selected to aggregate the traffic panels across both replicas.
@@ -135,6 +137,10 @@ For a standalone API on port `8765`, the API must be reachable from Docker at `h
 `POST /webhooks/github` accepts signed GitHub push and merged-PR metadata. The GitHub Actions workflow runs `scripts/sync_git_changes.py` to extract exact before/after YAML field values from Git and POST them to `/changes`. Configure `CHA_BAGAN_API_URL` and the API token in repository secrets to enable that delivery. `POST /webhooks/argocd` accepts authenticated Argo CD Notifications and associates the rollout timestamp with the Git revision even when the exact YAML diff arrives later. The Argo CD ConfigMap shows how to subscribe Applications to sync notifications.
 
 To inspect what the diff sender produces locally, run `uv run --locked python scripts/sync_git_changes.py --base HEAD~1 --head HEAD --dry-run`. GitHub, workflow, and Argo CD credentials are documented in `.env.example`.
+
+Successful rollout observations are stored separately from Git commits and scoped to the Argo application and reported environment or cluster. Include matching deployment labels on telemetry when the rollout is scoped. The combined HA and observability Compose command connects both APIs to Prometheus, Loki, and Tempo. Set `CHA_BAGAN_TELEMETRY_MODE=fixture` for an HA-only run.
+
+The built-in OTLP sample is labeled **Synthetic Dev**. Its optional example diff stays with that incident. Live recovery uses server-collected post-action counters, and **Verify observed recovery** can be retried when evidence is pending. Uploaded trace samples can be explored as samples. Live burn decisions use observed counter deltas and display an evidence gap when those counters are unavailable.
 
 ## Configuring Real AI Models (`Reasoning` Port)
 
@@ -148,6 +154,8 @@ Supported `CHA_BAGAN_REASONING_ADAPTER` modes:
 - `rules` (default): deterministic evidence-backed proposal via `RulesReasoningAdapter`.
 - `llm`: live model via `LLMReasoningAdapter` (`CHA_BAGAN_LLM_PROVIDER=openai_compat | gemini | ollama`). Analyzes actual telemetry, diffs, commit metadata, and stored operator corrections. Automatically falls back to labelled `rules_fallback` on timeout, HTTP error, or guardrail rejection.
 - `fault`: exercises `FaultReasoningAdapter` against `fixtures/agentic/llm-faults.json` (malformed JSON, nonexistent evidence ID, fabricated probability, policy override attempt, and 5× repeated plan loop) to prove external code guardrails reject every unsafe output and fall back safely.
+
+For an existing HA stack, set `CHA_BAGAN_REASONING_ADAPTER=llm` and the provider settings in `.env`. Recreate the two API services with the same Compose project name and `--env-file .env` so the containers receive those settings. For a reasoning-only demo, use effective autonomy **L1** and replay a scenario. Each synthetic fixture has a separate replay per effective autonomy and kill switch state. Repeating the same settings opens that replay's saved incident and audit history. L0 skips the model call.
 
 ---
 

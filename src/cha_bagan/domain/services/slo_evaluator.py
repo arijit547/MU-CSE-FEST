@@ -69,6 +69,17 @@ def _metrics(bundle: FixtureBundle, start, config: dict, enabled: frozenset) -> 
     return _population(groups, enabled)
 
 
+def _coverage(intervals: list[tuple[datetime, datetime]]) -> tuple[float, float]:
+    merged: list[tuple[datetime, datetime]] = []
+    for start, end in sorted(intervals):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+        else:
+            merged.append((start, end))
+    lengths = [(end - start).total_seconds() for start, end in merged]
+    return sum(lengths), max(lengths, default=0)
+
+
 def evaluate(bundle: FixtureBundle, config: dict) -> dict:
     enabled = frozenset(config["exclusions"])
     if not enabled.issubset({"canary", "mesh_rejected", "retry_attempt"}):
@@ -86,7 +97,10 @@ def evaluate(bundle: FixtureBundle, config: dict) -> dict:
     failures: Counter = Counter()
     impacted_routes: Counter = Counter()
     eligible_routes: Counter = Counter()
-    for row in bundle.requests:
+    measured = bundle.request_counts is not None
+    counts = bundle.request_counts or ()
+    sampled = bundle.provenance.get("source_profile") in ("live_otel", "otlp_direct", "synthetic_otlp") and not measured
+    for row in (() if measured else bundle.requests):
         if row.service != config["service"]:
             continue
         flags = _exclusions(row.attempt_number, row.is_canary, row.mesh_rejected)
@@ -104,14 +118,34 @@ def evaluate(bundle: FixtureBundle, config: dict) -> dict:
                 if failed:
                     impacted_routes[row.route] += 1
 
+    for row in counts:
+        if not display_start <= row.start < row.end <= bundle.end:
+            continue
+        flags = frozenset(row.exclusions)
+        groups[(flags, False)] += row.total - row.errors
+        groups[(flags, True)] += row.errors
+        if row.route and is_edge_service and flags.isdisjoint(enabled):
+            eligible_routes[row.route] += row.total
+            if row.errors:
+                impacted_routes[row.route] += row.errors
+
     def burn_window(window: dict) -> dict:
         seconds = window["seconds"]
-        covered = sum(0 < offset <= seconds for offset in traffic)
-        count = sum(count for offset, count in edge.items() if 0 < offset <= seconds)
-        errors = sum(count for offset, count in failures.items() if 0 < offset <= seconds)
-        ready = is_edge_service and covered == seconds and count > 0
+        if measured:
+            start = bundle.end - timedelta(seconds=seconds)
+            observed = [row for row in counts if start <= row.start < row.end <= bundle.end]
+            covered, continuous = _coverage([(row.start, row.end) for row in observed])
+            eligible = [row for row in observed if enabled.isdisjoint(row.exclusions)] if is_edge_service else []
+            count = sum(row.total for row in eligible)
+            errors = sum(row.errors for row in eligible)
+        else:
+            covered = sum(0 < offset <= seconds for offset in traffic)
+            continuous = 0
+            count = sum(count for offset, count in edge.items() if 0 < offset <= seconds)
+            errors = sum(count for offset, count in failures.items() if 0 < offset <= seconds)
+        ready = is_edge_service and not sampled and covered >= seconds and count > 0
         return {
-            **window, "covered_seconds": covered, "count": count, "errors": errors,
+            **window, "covered_seconds": covered, "continuous_seconds": continuous, "count": count, "errors": errors,
             "status": "AVAILABLE" if ready else "COVERAGE_UNAVAILABLE",
             "rate": errors / count / allowed_error if ready else None,
         }
@@ -138,9 +172,13 @@ def evaluate(bundle: FixtureBundle, config: dict) -> dict:
 
     projected_budget = round(config["expected_requests_per_second"] * config["budget_days"] * 86400 * allowed_error)
     budget_seconds = int(config["budget_days"] * 86400)
-    budget_covered = sum(0 < offset <= budget_seconds for offset in traffic)
-    actual_eligible = sum(count for offset, count in edge.items() if 0 < offset <= budget_seconds)
-    observed = sum(failures.values())
+    if measured:
+        budget_window = burn_window({"seconds": budget_seconds})
+        budget_covered, actual_eligible, observed = (budget_window[key] for key in ("covered_seconds", "count", "errors"))
+    else:
+        budget_covered = sum(0 < offset <= budget_seconds for offset in traffic)
+        actual_eligible = sum(count for offset, count in edge.items() if 0 < offset <= budget_seconds)
+        observed = sum(failures.values())
     if is_edge_service and budget_seconds > 0 and budget_covered >= budget_seconds and actual_eligible > 0:
         budget_basis = "actual"
         budget_allowed: int | float = actual_eligible * allowed_error
@@ -157,16 +195,20 @@ def evaluate(bundle: FixtureBundle, config: dict) -> dict:
     retry_attempts = sum(count for (flags, _), count in groups.items() if "retry_attempt" in flags)
     failed_retry_attempts = sum(count for (flags, failed), count in groups.items() if "retry_attempt" in flags and failed)
     non_retry_total = raw["count"] - retry_attempts
+    display_coverage = burn_window(display)
     return {
         "sli": {
             "service": config["service"], "objective": objective, "window": display["name"],
             "window_start": display_start.isoformat(), "window_end": bundle.end.isoformat(),
             "raw": raw, "edge": selected, "user_visible_error_rate": selected["error_rate"],
-            "metric_edge": _metrics(bundle, display_start, config, enabled) if is_edge_service else None,
+            "metric_edge": None if measured or not is_edge_service else _metrics(bundle, display_start, config, enabled),
             "exclusions": excluded, "unique_excluded": raw["count"] - selected["count"] if is_edge_service else 0,
             "canary_health": _summary(canary_total, canary_errors),
             "rate_limit_shed": {"count": shed_count, "share": shed_count / raw["count"] if raw["count"] else 0.0},
-            "coverage_status": burn_window(display)["status"],
+            "coverage_status": display_coverage["status"],
+            "continuous_coverage_seconds": display_coverage["continuous_seconds"],
+            "measurement_basis": ("observed_counters" if counts else "counters_unavailable") if measured
+            else "sampled_observations" if sampled else "request_observations",
         },
         "burn": tiers,
         "budget": {

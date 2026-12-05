@@ -237,9 +237,8 @@ def test_build_bundle_from_correlated_produces_valid_sli_and_evidence():
 
     cfg = load_config()
     slo_result = evaluate(bundle, {**cfg["slo"], "service": "payments-api"})
-    assert slo_result["sli"]["edge"]["count"] == 10
-    assert slo_result["sli"]["edge"]["errors"] == 2
-    assert abs(slo_result["sli"]["edge"]["error_rate"] - 0.2) < 1e-6
+    assert slo_result["sli"]["measurement_basis"] == "counters_unavailable"
+    assert slo_result["sli"]["edge"]["error_rate"] is None
 
 
 def test_build_bundle_from_otlp_handles_mixed_semconv_and_full_pipeline():
@@ -398,13 +397,34 @@ def _sample_healthy_otlp_recovery_payload(base_epoch: float) -> dict:
     }
 
 
-def test_incident_service_ingest_otlp_full_lifecycle_recompute_and_verify(tmp_path):
+def _configure_recovery_source(monkeypatch, service, store, incident_id, *, seconds=120):
+    from types import SimpleNamespace
+
+    observed_at = (datetime.now(UTC) - timedelta(minutes=6)).isoformat()
+    store.mutate(incident_id, lambda incident, _: incident.update(_action_observed_at=observed_at) or incident)
+
+    def correlated(_service, start, end, **_):
+        right = min(start + seconds, end)
+        labels = {"service": "payments-api", "route": "/v1/payments/charge"}
+        return {"metrics": [
+            {"name": "http_requests_total", "labels": labels, "values": [[start, 1000], [right, 2000]]},
+            {"name": "http_requests_errors_total", "labels": labels, "values": [[start, 400], [right, 400]]},
+        ]}
+
+    monkeypatch.setattr(service, "live_telemetry", SimpleNamespace())
+    monkeypatch.setattr(service, "query_live_telemetry", correlated)
+
+
+def test_incident_service_ingest_otlp_full_lifecycle_recompute_and_verify(tmp_path, monkeypatch):
+    import pytest
+
     from cha_bagan.adapters.driven.telemetry.seed import seed_datasets
     from cha_bagan.composition.container import build_service
+    from cha_bagan.domain.services.lifecycle import CommandError
 
     data_dir = tmp_path / "data"
     seed_datasets(data_dir, seed=20261203)
-    service, _, _ = build_service(data_dir, tmp_path / "live.sqlite3", reasoning_adapter="rules")
+    service, store, _ = build_service(data_dir, tmp_path / "live.sqlite3", reasoning_adapter="rules")
     service.set_autonomy("L2", "sre", "enable L2 for live OTLP lifecycle")
 
     base = 1796263500.0
@@ -435,9 +455,16 @@ def test_incident_service_ingest_otlp_full_lifecycle_recompute_and_verify(tmp_pa
     )
     assert receipt["receipt_id"]
 
-    # Recovery OTLP window spans > 60s after action_at so hold_satisfied is True
+    # A caller-provided healthy sample cannot verify a live incident.
     recovery_payload = _sample_healthy_otlp_recovery_payload(base + 400.0)
-    verified = service.verify(inc_id, "arijit", recovery_otlp=recovery_payload)
+    with pytest.raises(CommandError, match="server-collected"):
+        service.verify(inc_id, "arijit", recovery_otlp=recovery_payload)
+    _configure_recovery_source(monkeypatch, service, store, inc_id, seconds=10)
+    pending = service.verify(inc_id, "arijit")
+    assert pending["status"] == "VERIFYING" and pending["recovery"]["pending"] is True
+    assert service.close(inc_id, "arijit")["error"] == "VERIFICATION_REQUIRED"
+    _configure_recovery_source(monkeypatch, service, store, inc_id)
+    verified = service.verify(inc_id, "arijit")
     assert verified["recovery"] is not None
     assert verified["recovery"]["verified"] is True
     assert verified["recovery"]["symptom_resolved"] is True
@@ -546,7 +573,7 @@ def test_api_live_otel_endpoints_auth_size_limit_and_full_flow(tmp_path, monkeyp
 
     data_dir = tmp_path / "data"
     seed_datasets(data_dir, seed=20261203)
-    service, _, _ = build_service(data_dir, tmp_path / "api.sqlite3", reasoning_adapter="rules")
+    service, store, _ = build_service(data_dir, tmp_path / "api.sqlite3", reasoning_adapter="rules")
     service.set_autonomy("L2", "sre", "enable L2")
     client = TestClient(build_http(service, tmp_path / "web_dist"))
 
@@ -601,11 +628,15 @@ def test_api_live_otel_endpoints_auth_size_limit_and_full_flow(tmp_path, monkeyp
     )
     assert act_resp.status_code == 200
 
-    ver_resp = client.post(
+    fabricated = client.post(
         f"/incidents/{inc_id}/verification",
         json={"actor": "arijit", "recovery_otlp": _sample_healthy_otlp_recovery_payload(base + 400.0)},
         headers=headers,
     )
+    assert fabricated.status_code == 422
+    assert fabricated.json()["error"] == "UNTRUSTED_RECOVERY_DATA"
+    _configure_recovery_source(monkeypatch, service, store, inc_id)
+    ver_resp = client.post(f"/incidents/{inc_id}/verification", json={"actor": "arijit"}, headers=headers)
     assert ver_resp.status_code == 200
     assert ver_resp.json()["recovery"]["verified"] is True
 
@@ -770,9 +801,8 @@ def test_ecc_security_and_hardening_regression_guards(tmp_path):
         f"/incidents/{inc_id}/verification",
         json={"actor": "arijit", "recovery_otlp": tiny_recovery},
     )
-    assert ver_tiny.status_code == 200
-    assert ver_tiny.json()["recovery"]["hold_satisfied"] is False
-    assert ver_tiny.json()["recovery"]["verified"] is False
+    assert ver_tiny.status_code == 422
+    assert ver_tiny.json()["error"] == "UNTRUSTED_RECOVERY_DATA"
 
 
 def test_real_stack_tempo_base64_and_openmetrics_total_normalization():

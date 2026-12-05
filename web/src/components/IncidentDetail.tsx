@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { count, percent, time } from "../api";
+import { canVerifyRecovery } from "../types";
 import type { Event, Incident, PostIncidentReview, TrajectoryStep } from "../types";
 import {
   AlertTriangleIcon,
@@ -225,6 +226,7 @@ export function AttributionSection({
   const [objectName, setObjectName] = useState(cause.object_name ?? "");
   const [fieldPath, setFieldPath] = useState(cause.fields?.[0]?.path ?? "");
   const fallback = reasoning && (reasoning.mode.includes("fallback") || reasoning.guardrail_violations.length > 0);
+  const observeOnly = cause.cause_type === "observe_only";
 
   const rawCauseType = cause.cause_type ? cause.cause_type.replaceAll("_", " ") : "Root cause";
   const titledCauseType = rawCauseType.charAt(0).toUpperCase() + rawCauseType.slice(1);
@@ -262,11 +264,13 @@ export function AttributionSection({
       </div>
     </div>}
 
-    {cause.operator_question && <div className="guard-alert" role="status">
+    {(observeOnly || cause.operator_question) && <div className="guard-alert" role="status">
       <InfoCircleIcon size={16} />
       <div>
-        <strong>Operator question</strong>
-        <p>{cause.operator_question}</p>
+        <strong>{observeOnly ? "Replay saved in L0 · Observe only" : "Operator question"}</strong>
+        <p>{observeOnly
+          ? "An LLM proposal requires a fresh replay at effective autonomy L1 or higher. This replay retains its saved L0 result."
+          : cause.operator_question}</p>
       </div>
     </div>}
 
@@ -357,7 +361,9 @@ export function AttributionSection({
           </p>}
         </> : <>
           <h3>AI reasoning proposal</h3>
-          <p className="muted">Deterministic evidence correlation completed without a separate LLM proposal.</p>
+          <p className="muted">{observeOnly
+            ? "Model call skipped at L0 (observe only)."
+            : "Deterministic evidence correlation completed without a separate LLM proposal."}</p>
         </>}
       </div>
     </div>
@@ -468,8 +474,10 @@ export function RecoverySection({
   onClose: () => void;
   onReopen: () => void;
 }) {
-  const { recovery, closure } = incident;
-  const verified = Boolean(recovery?.verified);
+  const recovery = incident.recovery;
+  const closure = incident.status === "RESOLVED" ? incident.closure : null;
+  const needsVerification = canVerifyRecovery(incident);
+  const verified = Boolean(recovery?.verified && !needsVerification);
   const statusCardClass = recovery
     ? recovery.metastable_storm || !verified
       ? "panel recovery-status warning"
@@ -481,7 +489,9 @@ export function RecoverySection({
     : recovery
       ? verified
         ? "Observed recovery verified"
-        : recovery.metastable_storm
+        : recovery.pending
+          ? "Waiting for recovery evidence"
+          : recovery.metastable_storm
           ? "Metastable storm · Recovery failed"
           : "Recovery failed"
       : incident.status === "VERIFYING"
@@ -502,7 +512,7 @@ export function RecoverySection({
         <h2 id="recovery-heading">Recovery verification</h2>
         <p>Verify field readback, post-action SLI recovery, and hold duration before human closure.</p>
       </div>
-      {recovery && <span className={verified ? "tag" : "tag severe"}>{verified ? "Verified" : "Failed"}</span>}
+      {recovery && <span className={verified ? "tag" : "tag severe"}>{verified ? "Verified" : recovery.pending ? "Pending" : "Failed"}</span>}
     </div>
     <div className="recovery-grid">
       <div className={statusCardClass}>
@@ -523,7 +533,7 @@ export function RecoverySection({
           </div>
         </div>}
         <div className="decision-actions">
-          {incident.status === "VERIFYING" && !recovery && (
+          {needsVerification && (
             <button type="button" className="control primary" disabled={busy || !actor.trim()} onClick={onVerify}>
               Verify observed recovery
             </button>
@@ -538,11 +548,8 @@ export function RecoverySection({
               Reopen incident
             </button>
           )}
-          {incident.status !== "VERIFYING" && incident.status !== "RESOLVED" && (
-            <button type="button" className="control" disabled>Verify observed recovery</button>
-          )}
         </div>
-        {incident.status === "VERIFYING" && !actor.trim() && (
+        {(needsVerification || incident.status === "VERIFYING") && !actor.trim() && (
           <p className="operator-note">Enter an operator name in the Operator decision card above to sign verification or closure.</p>
         )}
       </div>

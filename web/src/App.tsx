@@ -30,8 +30,9 @@ import {
   EvidenceTimeline,
   RecoverySection,
 } from "./components/IncidentDetail";
-import { buildSampleHealthyOtlpRecovery, LiveIngestPanel } from "./components/LiveIngestPanel";
+import { LiveIngestPanel } from "./components/LiveIngestPanel";
 import { severityTone, SloPanel } from "./components/SloPanel";
+import { canVerifyRecovery } from "./types";
 import type {
   AutonomyLevel,
   CalibrationMetrics,
@@ -314,7 +315,7 @@ function App() {
     return interact(async () => {
       const opened = await request<Incident>(`/scenarios/${encodeURIComponent(targetId)}/run`, { source: "synthetic" });
       await openIncident(opened.incident_id);
-      setNotice(`${opened.provenance.label} replay loaded · ${opened.incident_id}`);
+      setNotice(`${opened.provenance.label} replay loaded · ${opened.autonomy_level} · ${opened.incident_id}`);
       window.scrollTo({ top: 0, behavior: "smooth" });
     });
   }
@@ -324,6 +325,7 @@ function App() {
     title: string;
     otlp: Record<string, unknown>;
     changes?: Record<string, unknown>[];
+    source?: "synthetic";
   }) {
     return interact(async () => {
       const opened = await request<Incident>("/incidents/ingest/otlp", payload);
@@ -343,12 +345,6 @@ function App() {
   }
 
   function verifyIncident() {
-    if (!incident) return;
-    if (incident.provenance.source_profile === "otlp_direct") {
-      const targetSvc = incident.provenance.service ?? incident.sli.service;
-      const recovery_otlp = buildSampleHealthyOtlpRecovery(targetSvc, incident.sli.window_end);
-      return operatorCommand("verification", { recovery_otlp });
-    }
     return operatorCommand("verification");
   }
 
@@ -1086,13 +1082,13 @@ function App() {
                             Refresh worker status
                           </button>
                         )}
-                        {incident.status === "VERIFYING" && !incident.recovery && (
+                        {canVerifyRecovery(incident) && (
                           <button type="button" className="control primary" disabled={busy || !actor.trim()}
                             onClick={() => void verifyIncident()}>
-                            {incident.provenance.source_profile === "otlp_direct" ? "Verify with healthy OTLP" : "Verify observed recovery"}
+                            Verify observed recovery
                           </button>
                         )}
-                        {incident.status === "VERIFYING" && incident.recovery?.verified && (
+                        {incident.status === "VERIFYING" && incident.recovery?.verified && !canVerifyRecovery(incident) && (
                           <button type="button" className="control primary" disabled={busy || !actor.trim()}
                             onClick={() => void operatorCommand("closure")}>
                             Close incident

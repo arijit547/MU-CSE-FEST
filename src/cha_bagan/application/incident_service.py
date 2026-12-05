@@ -2,11 +2,16 @@ import math
 import re
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 
 from cha_bagan.application.outbox_worker import OutboxWorker
-from cha_bagan.application.pipeline import classify_severity, collect_incident
+from cha_bagan.application.pipeline import (
+    classify_severity,
+    collect_incident,
+    incident_identifier,
+)
 from cha_bagan.domain.models import FixtureBundle
 from cha_bagan.domain.ports import (
     AuditStore,
@@ -48,6 +53,14 @@ from cha_bagan.domain.services.slo_evaluator import evaluate
 
 def _public(incident: dict) -> dict:
     return {key: value for key, value in incident.items() if not key.startswith("_")}
+
+
+def _arm_approval(incident: dict) -> None:
+    incident["_approval_requested_at"] = datetime.now(UTC).isoformat()
+    incident["_approval_evidence_at"] = incident["updated_at"]
+
+
+_LIVE_INCIDENT_SOURCES = {"live_otel", "otlp_direct", "synthetic_otlp"}
 
 
 class IncidentService:
@@ -140,7 +153,7 @@ class IncidentService:
             }
         metric_re = (
             "http_requests_total|http_requests_errors_total|"
-            "upstream_cx_overflow(_total)?|upstream_rq_pending_overflow(_total)?|up"
+            "http_server_request_duration_seconds_count|upstream_cx_overflow(_total)?|upstream_rq_pending_overflow(_total)?|up"
         )
         promql = (
             f'{{__name__=~"{metric_re}",service_name="{service}"}} '
@@ -196,12 +209,22 @@ class IncidentService:
         slo_config: dict | None = None,
         persist_snapshot: bool = False,
         span_tag: str = "scenario",
+        changes_to_persist: list[dict] | None = None,
     ) -> dict:
         started = time.perf_counter()
         dataset_id = str(bundle.provenance.get("dataset_id") or span_tag)
         try:
-            corrections = self.store.list_corrections()
             control = self.get_control_state()
+            replay_id = None
+            if bundle.provenance["source_profile"] == "synthetic":
+                scope = (control["effective_autonomy"], control["kill_switch_active"])
+                replay_id = incident_identifier(bundle, scope)
+                stored = self._saved_replay(bundle, replay_id, scope)
+                if stored is not None:
+                    if self._should_retry_fallback_reasoning(stored, bundle, control):
+                        return self._retry_cached_reasoning(stored, bundle)
+                    return _public(stored)
+            corrections = self.store.list_corrections()
             active_reasoning = (
                 self.fault_reasoning
                 if bundle.provenance.get("reasoning_adapter") == "fault" and self.fault_reasoning is not None
@@ -213,10 +236,13 @@ class IncidentService:
                 self.clock_for(bundle.end), reasoning=active_reasoning, corrections=corrections,
                 autonomy_level=control["configured_autonomy"], kill_switch_active=control["kill_switch_active"],
                 remediation_mode=self.remediation_mode(),
+                incident_id=replay_id,
             )
             if persist_snapshot and self.telemetry_ingest is not None:
                 incident["_live_bundle_snapshot"] = self.telemetry_ingest.serialize_snapshot(bundle)
-            stored = self.store.create(incident, events)
+            if incident["status"] == "AWAITING_APPROVAL":
+                _arm_approval(incident)
+            stored = self.store.create(incident, events, changes=changes_to_persist) if changes_to_persist else self.store.create(incident, events)
         except Exception:
             self.monitor.record_stage_span(
                 "pipeline", (time.perf_counter() - started) * 1000, False,
@@ -236,6 +262,72 @@ class IncidentService:
                 "reasoning", elapsed_ms, ok=not degraded, degraded=degraded, timestamp_epoch=now,
             )
         return _public(stored)
+
+    def _saved_replay(self, bundle: FixtureBundle, replay_id: str, scope: tuple[str, bool]) -> dict | None:
+        try:
+            return self.store.get(replay_id)
+        except NotFoundError:
+            pass
+        legacy_id = incident_identifier(bundle)
+        try:
+            legacy = self.store.get(legacy_id)
+        except NotFoundError:
+            return None
+        if (legacy.get("autonomy_level"), legacy.get("kill_switch_active", False)) != scope:
+            return None
+        # Older snapshots did not store an immutable replay scope. Takeover and resume can change the displayed level.
+        if any(event["event_type"] in {"operator_takeover", "agent_resumed"} for event in self.store.history(legacy_id)):
+            return None
+        return legacy
+
+    def _should_retry_fallback_reasoning(self, stored: dict, bundle: FixtureBundle, control: dict) -> bool:
+        if control["effective_autonomy"] == "L0":
+            return False
+        if bundle.provenance.get("reasoning_adapter") == "fault":
+            return False
+        if getattr(self.reasoning, "mode", None) != "llm":
+            return False
+        if (
+            stored.get("approval") is not None
+            or stored.get("actions")
+            or stored.get("recovery") is not None
+            or stored.get("review_status") != "UNREVIEWED"
+            or stored.get("status") == "RESOLVED"
+            or stored.get("taken_over")
+        ):
+            return False
+        reasoning = stored.get("reasoning") or {}
+        return reasoning.get("mode") == "rules" or reasoning.get("fallback_reason") in {
+            "LLM_UNAVAILABLE",
+            "LLM_NOT_CONFIGURED",
+        }
+
+    def _retry_cached_reasoning(self, stored: dict, bundle: FixtureBundle) -> dict:
+        started = time.perf_counter()
+        corrections = self.store.list_corrections()
+        baseline = stored.get("attributed_cause") or {}
+        slo_payload = {"sli": stored.get("sli", {}), "burn": stored.get("burn", []), "impact": stored.get("impact", {})}
+        refreshed = self.reasoning.analyze(bundle, baseline, slo_payload, corrections)
+        now = time.time()
+        elapsed_ms = (time.perf_counter() - started) * 1000
+        degraded = "fallback" in str(refreshed.get("mode", ""))
+        self.monitor.record_dependency_call("reasoning", elapsed_ms, ok=not degraded, degraded=degraded, timestamp_epoch=now)
+        if degraded:
+            return _public(stored)
+
+        def apply(incident: dict, events: list[dict]) -> dict:
+            incident["reasoning"] = refreshed
+            record(
+                incident,
+                events,
+                "reasoning_refreshed",
+                "system",
+                mode=refreshed.get("mode"),
+                provider=refreshed.get("provider"),
+            )
+            return _public(incident)
+
+        return self.store.mutate(stored["incident_id"], apply)
 
     def run_scenario(self, dataset_id: str) -> dict:
         started = time.perf_counter()
@@ -263,7 +355,7 @@ class IncidentService:
             raise CommandError("INVALID_CHANGE_EVENT", f"{field_name} must include a timezone offset.", 422)
         return parsed.astimezone(UTC).isoformat()
 
-    def record_change_event(self, payload: dict) -> dict:
+    def _normalize_change(self, payload: dict) -> dict:
         if not isinstance(payload, dict):
             raise CommandError("INVALID_CHANGE_EVENT", "Change event must be a JSON object.", 422)
         if not payload.get("object_name") or not payload.get("object_kind"):
@@ -271,14 +363,18 @@ class IncidentService:
         now_iso = datetime.now(tz=UTC).isoformat()
         committed = self._normalize_utc_timestamp(payload.get("committed_at"), "committed_at", now_iso)
         merged = self._normalize_utc_timestamp(payload.get("merged_at"), "merged_at", committed)
-        synced = self._normalize_utc_timestamp(payload.get("synced_at"), "synced_at", merged)
-        normalized = {
+        synced = self._normalize_utc_timestamp(payload.get("synced_at"), "synced_at", "")
+        if str(payload.get("source") or "").lower() == "git" and not payload.get("gitops_synced"):
+            synced = ""
+        return {
             **payload,
             "committed_at": committed,
             "merged_at": merged,
-            "synced_at": synced,
+            "synced_at": synced or None,
         }
-        return self.store.save_change_event(normalized)
+
+    def record_change_event(self, payload: dict) -> dict:
+        return self.store.save_change_event(self._normalize_change(payload))
 
     def record_gitops_sync(
         self,
@@ -299,6 +395,7 @@ class IncidentService:
             normalized_synced,
             argocd_app=argocd_app,
             sync_status=sync_status,
+            resources=fallback_events,
         )
         if updated:
             return {
@@ -328,6 +425,25 @@ class IncidentService:
             "events": created,
         }
 
+    def _scoped_changes(self, bundle: FixtureBundle, changes: list[dict]) -> list[dict]:
+        scope = bundle.provenance.get("deployment_scope") or {}
+        if scope.get("ambiguous"):
+            return []
+        scoped = []
+        for change in changes:
+            relevant_keys = (key for key in ("environment", "cluster")
+                             if change.get(key) or (scope.get(key) and change.get("source") == "gitops"))
+            if all(scope.get(key) == change.get(key) for key in relevant_keys):
+                scoped.append(change)
+        applications: dict[tuple, set] = {}
+        for change in scoped:
+            signature = tuple(change.get(key) for key in ("commit_sha", "object_kind", "namespace", "object_name"))
+            if change.get("argocd_app"):
+                applications.setdefault(signature, set()).add(change["argocd_app"])
+        return [change for change in scoped if len(applications.get(tuple(change.get(key) for key in (
+            "commit_sha", "object_kind", "namespace", "object_name",
+        )), ())) <= 1]
+
     def run_live_incident(self, service: str, start: float, end: float, *, title: str | None = None) -> dict:
         if not isinstance(service, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", service):
             raise CommandError("INVALID_SERVICE_NAME", "service must match ^[A-Za-z0-9._-]{1,64}$.", 422)
@@ -355,7 +471,8 @@ class IncidentService:
         window_end_iso = datetime.fromtimestamp(end, tz=UTC).isoformat()
         changes = self.store.list_change_events(lookback_start, window_end_iso)
         try:
-            bundle = self.telemetry_ingest.build_from_correlated(service, start, end, correlated, changes=changes, title=title)
+            bundle = self.telemetry_ingest.build_from_correlated(service, start, end, correlated, title=title)
+            bundle = self.telemetry_ingest.attach_changes(bundle, self._scoped_changes(bundle, changes))
         except (TypeError, ValueError, OverflowError, OSError) as exc:
             raise CommandError("INVALID_TELEMETRY_DATA", str(exc), 422) from exc
         return self._execute_bundle_pipeline(
@@ -369,6 +486,7 @@ class IncidentService:
         service: str | None = None,
         title: str | None = None,
         changes: list[dict] | None = None,
+        source: str = "otlp",
     ) -> dict:
         if service is not None and (not isinstance(service, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", service)):
             raise CommandError("INVALID_SERVICE_NAME", "service must match ^[A-Za-z0-9._-]{1,64}$.", 422)
@@ -379,22 +497,29 @@ class IncidentService:
             bundle = self.telemetry_ingest.build_from_otlp(payload, changes=None, service=service, title=title)
         except (TypeError, ValueError, OverflowError, OSError) as exc:
             raise CommandError("INVALID_OTLP_PAYLOAD", str(exc), 422) from exc
-        attached_changes: list[dict] = []
+        synthetic = source == "synthetic" or bundle.provenance.get("source_profile") == "synthetic_otlp"
+        if synthetic:
+            bundle = replace(bundle, provenance={**bundle.provenance, "source_profile": "synthetic_otlp",
+                                                 "label": "Synthetic Dev", "official_status": "SELF_GENERATED_SYNTHETIC"})
+        changes_to_persist = []
         if changes:
-            for ch in changes[:100]:
-                if isinstance(ch, dict):
-                    attached_changes.append(self.record_change_event(ch))
+            normalized = [self._normalize_change(ch) for ch in changes[:100]]
+            changes_to_persist = [] if synthetic else normalized
+            attached_changes = [change for change in normalized if change.get("synced_at")]
+        elif synthetic:
+            attached_changes = []
         else:
             lookback_start = (bundle.start - timedelta(minutes=30)).isoformat()
             attached_changes = self.store.list_change_events(lookback_start, bundle.end.isoformat())
         if attached_changes:
-            bundle = self.telemetry_ingest.attach_changes(bundle, attached_changes)
+            bundle = self.telemetry_ingest.attach_changes(bundle, self._scoped_changes(bundle, attached_changes))
         target_service = str(bundle.provenance.get("service") or service or self.config["slo"]["service"])
         return self._execute_bundle_pipeline(
             bundle,
             slo_config=self._slo_config_for_service(target_service),
             persist_snapshot=True,
             span_tag=f"otlp:{target_service}",
+            changes_to_persist=changes_to_persist,
         )
 
     def get_incident(self, incident_id: str) -> dict:
@@ -420,7 +545,7 @@ class IncidentService:
     def recompute_slo(self, incident_id: str, objective: float) -> dict:
         incident = self.store.get(incident_id)
         stored = incident["provenance"]
-        if stored.get("source_profile") in ("live_otel", "otlp_direct"):
+        if stored.get("source_profile") in _LIVE_INCIDENT_SOURCES:
             snapshot = incident.get("_live_bundle_snapshot")
             if snapshot is None or self.telemetry_ingest is None:
                 raise CommandError("LIVE_SNAPSHOT_UNAVAILABLE", "Original live telemetry snapshot is unavailable.", 409)
@@ -518,17 +643,40 @@ class IncidentService:
                                 incident, events, "plan_regenerated", actor,
                                 target=new_plan["target"], revision=new_plan["revision"],
                             )
+                        if incident["status"] == "AWAITING_APPROVAL":
+                            _arm_approval(incident)
                     elif new_decision["refusing_guard"] is not None and incident["status"] == "AWAITING_APPROVAL":
                         transition(
                             incident, events, "ESCALATED", "action_refused", actor=actor,
                             guard=new_decision["refusing_guard"], reason=new_decision["reason"],
                         )
+            if incident["status"] == "ATTRIBUTING":
+                self._plan_after_reopen(incident, events, actor)
             return _public(incident)
 
         result = self.store.mutate(incident_id, apply)
         for correction in captured_corrections:
             self.store.save_correction(correction)
         return result
+
+    def _plan_after_reopen(self, incident: dict, events: list[dict], actor: str) -> None:
+        cause = incident["attributed_cause"]
+        decision = safety_decision(
+            cause, self.config["policies"], self.clock_for(datetime.fromisoformat(incident["updated_at"])),
+            remediation_mode=self.remediation_mode(),
+        )
+        plan = propose(cause, decision, incident["impact"])
+        incident["safety_decision"], incident["plan"] = decision, plan
+        if cause.get("status") != "ATTRIBUTED" or plan is None:
+            transition(incident, events, "NEEDS_REVIEW", "attribution_needs_review", actor=actor)
+            return
+        transition(incident, events, "ATTRIBUTED", "cause_attributed", actor=actor, target=plan["target"])
+        transition(incident, events, "PLANNING", "plan_proposed", actor=actor, target=plan["target"])
+        if decision["refusing_guard"]:
+            transition(incident, events, "ESCALATED", "action_refused", actor=actor, **decision)
+        else:
+            transition(incident, events, "AWAITING_APPROVAL", "approval_requested", actor=actor, **decision)
+            _arm_approval(incident)
 
     def trajectory(self, incident_id: str) -> list[dict]:
         return list(self.store.get(incident_id).get("trajectory", ()))
@@ -639,10 +787,14 @@ class IncidentService:
                 raise CommandError("INVALID_TIMESTAMP", "now_iso must include a timezone offset.", 422)
 
         def apply(incident: dict, events: list[dict]) -> dict:
-            if incident["status"] != "AWAITING_APPROVAL":
+            if incident["status"] != "AWAITING_APPROVAL" or incident.get("approval") is not None:
                 return {"timed_out": False, "status": incident["status"], "auto_approved": False}
-            requested_at = datetime.fromisoformat(incident["updated_at"])
-            now = parsed_now if parsed_now is not None else requested_at
+            timestamp = incident.get("_approval_requested_at", incident["updated_at"])
+            use_fixture_clock = parsed_now is not None and incident["provenance"].get("source_profile") == "synthetic"
+            if use_fixture_clock:
+                timestamp = incident.get("_approval_evidence_at", incident["updated_at"])
+            requested_at = datetime.fromisoformat(timestamp)
+            now = parsed_now if use_fixture_clock else datetime.now(UTC)
             timeout_s = int(self.config["policies"].get("approval_timeout_seconds", 900))
             verdict = check_approval_timeout(requested_at, now, timeout_seconds=timeout_s)
             if verdict["timed_out"]:
@@ -674,6 +826,9 @@ class IncidentService:
 
         def enqueue_apply(incident: dict, events: list[dict]) -> dict:
             nonlocal enqueued_job
+            if incident["provenance"].get("source_profile") == "synthetic_otlp" and self.remediation_mode() != "simulated":
+                record(incident, events, "action_refused", guard="synthetic_evidence", reason="Synthetic sample only.")
+                return {"error": "ACTION_REFUSED", "message": "Synthetic OTLP only permits simulated remediation."}
             plan = incident["plan"]
             if plan is None:
                 record(incident, events, "action_refused", reason="No executable remediation plan exists.")
@@ -916,6 +1071,7 @@ class IncidentService:
                 actor=actor, receipt_id=receipt_id, outbox_job_id=job_id, fence_token=fence_token,
                 target=plan["target"], diff=plan["diff"], evidence=incident["attributed_cause"]["evidence"],
             )
+            incident["_action_observed_at"] = datetime.now(UTC).isoformat()
             traj = list(incident.get("trajectory") or ())
             traj.append(
                 build_trajectory_step(
@@ -950,43 +1106,64 @@ class IncidentService:
 
         return self.store.mutate(incident_id, apply_mutation)
 
+    def _recovery_action_time(self, incident_id: str, incident: dict) -> datetime | None:
+        if incident.get("_action_observed_at"):
+            return datetime.fromisoformat(incident["_action_observed_at"])
+        if self.outbox is None:
+            return None
+        last_action = next((event for event in reversed(self.store.history(incident_id))
+                            if event.get("event_type") == "action_applied"), None)
+        receipt_id = (last_action or {}).get("details", {}).get("receipt_id")
+        if not receipt_id:
+            return None
+        for key, entry in incident.get("_receipts", {}).items():
+            if (entry.get("outcome") or {}).get("receipt_id") != receipt_id:
+                continue
+            receipt = self.outbox.get_receipt(incident_id, key)
+            if receipt and (receipt.get("receipt") or {}).get("receipt_id") == receipt_id:
+                return datetime.fromtimestamp(receipt["created_at"], UTC)
+        return None
+
     def verify(self, incident_id: str, actor: str, *, recovery_otlp: dict | None = None) -> dict:
         current = self.store.get(incident_id)
-        if current["recovery"] is not None:
+        is_live = current["provenance"].get("source_profile") in _LIVE_INCIDENT_SOURCES
+        if recovery_otlp is not None:
+            raise CommandError("UNTRUSTED_RECOVERY_DATA", "Recovery must use server-collected telemetry.", 422)
+        previous = current["recovery"] or {}
+        if previous and not previous.get("pending") and (not is_live or previous.get("trusted_telemetry")):
             return _public(current)
-        if current["status"] != "VERIFYING":
+        retry_legacy = is_live and current["status"] == "ESCALATED" and previous and not previous.get("hold_satisfied")
+        if current["status"] != "VERIFYING" and not retry_legacy:
             raise CommandError("INVALID_STATE_TRANSITION", "An applied simulated action must be awaiting verification.")
-        source_profile = current["provenance"].get("source_profile")
-        if source_profile in ("live_otel", "otlp_direct"):
+        action_at = datetime.fromisoformat(current["updated_at"])
+        if is_live:
             if self.telemetry_ingest is None:
                 raise CommandError("INGEST_ADAPTER_MISSING", "TelemetryIngestPort is not configured.", 503)
+            if self.live_telemetry is None:
+                raise CommandError("RECOVERY_DATA_UNAVAILABLE", "Enable live telemetry to collect recovery observations.", 503)
+            observed_action = self._recovery_action_time(incident_id, current)
+            if observed_action is None:
+                raise CommandError("ACTION_TIME_UNVERIFIED", "The applied action has no recorded observation time.", 409)
+            action_at = observed_action
             target_service = str(current["provenance"].get("service") or current["_slo_config"]["service"])
             try:
-                if recovery_otlp is not None:
-                    try:
-                        bundle = self.telemetry_ingest.build_from_otlp(
-                            recovery_otlp, service=target_service, title=f"OTLP Recovery · {target_service}",
-                        )
-                    except (TypeError, ValueError, OverflowError, AttributeError) as exc:
-                        raise CommandError("INVALID_OTLP_PAYLOAD", str(exc), 422) from exc
-                elif source_profile == "live_otel" and self.live_telemetry is not None:
-                    now_ts = time.time()
-                    action_epoch = datetime.fromisoformat(current["updated_at"]).astimezone(UTC).timestamp()
-                    win_sec = int(current["_slo_config"].get("display_window", {}).get("seconds", 300))
-                    query_start = max(action_epoch, now_ts - win_sec)
-                    query_end = max(now_ts, query_start + 1.0)
-                    correlated = self.query_live_telemetry(
-                        target_service, query_start, query_end, incident_id=incident_id, include_all_spans=True,
-                    )
-                    bundle = self.telemetry_ingest.build_from_correlated(
-                        target_service, query_start, query_end, correlated, title=f"Live Recovery · {target_service}",
-                    )
-                else:
-                    raise CommandError(
-                        "RECOVERY_DATA_UNAVAILABLE",
-                        "Supply recovery_otlp payload or enable CHA_BAGAN_TELEMETRY_MODE=live to verify live recovery.",
-                        503,
-                    )
+                query_end = time.time()
+                win_sec = int(current["_slo_config"]["display_window"]["seconds"])
+                query_start = max(action_at.timestamp(), query_end - win_sec)
+                if query_end <= query_start:
+                    raise CommandError("RECOVERY_PENDING", "Waiting for telemetry after the applied action.", 409)
+                correlated = self.query_live_telemetry(
+                    target_service, query_start, query_end, incident_id=incident_id, include_all_spans=True,
+                )
+                bundle = self.telemetry_ingest.build_from_correlated(
+                    target_service, query_start, query_end, correlated, title=f"Live Recovery · {target_service}",
+                )
+                original_scope = current["provenance"].get("deployment_scope") or {}
+                observed_scope = bundle.provenance.get("deployment_scope") or {}
+                if original_scope.get("ambiguous") or observed_scope.get("ambiguous") or any(
+                    observed_scope.get(key) != value for key, value in original_scope.items()
+                ):
+                    raise CommandError("RECOVERY_SCOPE_UNVERIFIED", "Recovery telemetry must match the incident deployment scope.", 409)
                 result = evaluate(bundle, current["_slo_config"])
                 result["sli"]["latency"] = evaluate_latency_sli(bundle, current["_slo_config"])
                 result["sli"]["merchant"] = evaluate_merchant_sli(bundle, current["_slo_config"])
@@ -1009,24 +1186,36 @@ class IncidentService:
                 raise CommandError("RECOVERY_DATA_UNAVAILABLE", "The configured recovery sample is unavailable.", 503) from error
 
         def apply(incident: dict, events: list[dict]) -> dict:
-            if incident["recovery"] is not None:
+            stored_recovery = incident["recovery"] or {}
+            if stored_recovery and not stored_recovery.get("pending") and (not is_live or stored_recovery.get("trusted_telemetry")):
                 return _public(incident)
+            if retry_legacy and incident["status"] == "ESCALATED" and stored_recovery == previous:
+                transition(incident, events, "VERIFYING", "recovery_verification_retried", actor=actor)
             if incident["status"] != "VERIFYING":
                 raise CommandError("INVALID_STATE_TRANSITION", "An applied simulated action must be awaiting verification.")
+            if is_live and incident.get("_action_observed_at") != current.get("_action_observed_at"):
+                raise CommandError("STALE_RECOVERY_CHECK", "The action changed during verification.")
 
             record(incident, events, "verification_started", actor)
-            action_at = datetime.fromisoformat(incident["updated_at"])
             sli = result["sli"]
             hold_seconds = int(self.config["policies"].get("verification_hold_seconds", 60))
             verdict = evaluate_verification_hold(incident, bundle, result, action_at, hold_seconds=hold_seconds)
-            verified = verdict["verified"]
-            incident["updated_at"] = max(action_at, self.clock_for(bundle.end).now()).isoformat()
+            pending = is_live and not verdict["verified"] and (
+                not verdict["hold_satisfied"] or not verdict["post_action_observations"]
+                or not verdict["affected_routes_observed"] or verdict["availability"] is None
+                or not verdict["coverage_ok"]
+            )
+            verified = verdict["verified"] and not pending
+            if not pending:
+                incident["updated_at"] = max(action_at, self.clock_for(bundle.end).now()).isoformat()
             incident["recovery"] = {
-                **verdict,
+                **verdict, "verified": verified, "pending": bool(pending), "trusted_telemetry": is_live,
                 "window_start": sli["window_start"], "window_end": sli["window_end"], "dataset": bundle.provenance,
             }
             if verified:
                 record(incident, events, "recovery_verified", actor, **incident["recovery"])
+            elif pending:
+                record(incident, events, "recovery_pending", actor, **incident["recovery"])
             else:
                 transition(incident, events, "ESCALATED", "recovery_failed", actor=actor, **incident["recovery"])
             traj = list(incident.get("trajectory") or ())
@@ -1039,7 +1228,7 @@ class IncidentService:
                     "verify_recovery",
                     {"incident_id": incident_id, "actor": actor},
                     f"verified={verified}, status={incident['status']}",
-                    ["RECOVERY_VERIFIED"] if verified else ["RECOVERY_FAILED"], 11,
+                    ["RECOVERY_VERIFIED" if verified else "RECOVERY_PENDING" if pending else "RECOVERY_FAILED"], 11,
                 )
             )
             incident["trajectory"] = traj
@@ -1052,7 +1241,9 @@ class IncidentService:
                 msg = "A human already closed this incident."
                 record(incident, events, "closure_refused", actor, reason=msg)
                 return {"error": "INVALID_STATE_TRANSITION", "message": msg}
-            if incident["status"] != "VERIFYING" or not (incident["recovery"] or {}).get("verified"):
+            recovery = incident["recovery"] or {}
+            live_without_proof = incident["provenance"].get("source_profile") in _LIVE_INCIDENT_SOURCES and not recovery.get("trusted_telemetry")
+            if incident["status"] != "VERIFYING" or not recovery.get("verified") or live_without_proof:
                 msg = "Observed recovery is required before human closure."
                 record(incident, events, "closure_refused", actor, reason=msg)
                 return {"error": "VERIFICATION_REQUIRED", "message": msg}
@@ -1081,6 +1272,8 @@ class IncidentService:
             # Preserve prior closure record and history while returning to ATTRIBUTING per §9.
             incident["reopened"] = {"actor": actor, "role": role, "rationale": rationale, "at": incident["updated_at"]}
             incident["recovery"] = None
+            incident["approval"] = None
+            incident["review_status"] = "UNREVIEWED"
             transition(incident, events, "ATTRIBUTING", "incident_reopened", actor=actor, role=role, rationale=rationale)
             return _public(incident)
         return self.store.mutate(incident_id, apply)

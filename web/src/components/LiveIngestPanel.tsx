@@ -41,16 +41,20 @@ export function buildSampleOtlpOutage(service: string, peer: string): { otlp: Re
     ],
   });
 
+  const resource = { attributes: [
+    { key: "service.name", value: { stringValue: service } },
+    { key: "cha_bagan.synthetic", value: { boolValue: true } },
+  ] };
   const otlp = {
     resourceSpans: [
       {
-        resource: { attributes: [{ key: "service.name", value: { stringValue: service } }] },
+        resource,
         scopeSpans: [{ spans }],
       },
     ],
     resourceMetrics: [
       {
-        resource: { attributes: [{ key: "service.name", value: { stringValue: service } }] },
+        resource,
         scopeMetrics: [
           {
             metrics: [
@@ -93,7 +97,7 @@ export function buildSampleOtlpOutage(service: string, peer: string): { otlp: Re
     ],
     resourceLogs: [
       {
-        resource: { attributes: [{ key: "service.name", value: { stringValue: service } }] },
+        resource,
         scopeLogs: [
           {
             logRecords: [
@@ -137,40 +141,6 @@ export function buildSampleOtlpOutage(service: string, peer: string): { otlp: Re
   return { otlp, change };
 }
 
-export function buildSampleHealthyOtlpRecovery(service: string, startAfterIso: string): Record<string, unknown> {
-  const parsedMs = new Date(startAfterIso).getTime();
-  const baseNowSec = Math.floor(Date.now() / 1000);
-  const afterSec = Number.isFinite(parsedMs)
-    ? Math.max(baseNowSec, Math.ceil(parsedMs / 1000) + 15)
-    : baseNowSec + 15;
-  const t0Ns = BigInt(afterSec) * 1_000_000_000n;
-  const spans = [];
-  for (let i = 0; i < 22; i++) {
-    const startNs = t0Ns + BigInt(i * 15) * 1_000_000_000n;
-    spans.push({
-      traceId: (afterSec + 1000 + i).toString(16).padStart(32, "0"),
-      spanId: (afterSec + 1000 + i).toString(16).padStart(16, "0"),
-      name: "POST /v1/payments/charge",
-      kind: 2,
-      startTimeUnixNano: startNs.toString(),
-      endTimeUnixNano: (startNs + 34_000_000n).toString(),
-      status: { code: 1 },
-      attributes: [
-        { key: "http.response.status_code", value: { intValue: "200" } },
-        { key: "http.route", value: { stringValue: "/v1/payments/charge" } },
-      ],
-    });
-  }
-  return {
-    resourceSpans: [
-      {
-        resource: { attributes: [{ key: "service.name", value: { stringValue: service } }] },
-        scopeSpans: [{ spans }],
-      },
-    ],
-  };
-}
-
 export function LiveIngestPanel({
   busy,
   onClose,
@@ -184,6 +154,7 @@ export function LiveIngestPanel({
     title: string;
     otlp: Record<string, unknown>;
     changes?: Record<string, unknown>[];
+    source?: "synthetic";
   }) => void;
   onQueryLive: (payload: { service: string; start: number; end: number; title?: string }) => void;
 }) {
@@ -192,14 +163,15 @@ export function LiveIngestPanel({
   const [peer, setPeer] = useState("ledger-service");
   const [title, setTitle] = useState("Live OTLP · Payment gateway anomaly");
   const [lookbackMin, setLookbackMin] = useState(15);
-  const [includeChange, setIncludeChange] = useState(true);
+  const [includeChange, setIncludeChange] = useState(false);
   const [otlpText, setOtlpText] = useState("");
-  const [sampleChange, setSampleChange] = useState<Record<string, unknown> | null>(null);
+  const [sample, setSample] = useState<{ text: string; service: string; change: Record<string, unknown> } | null>(null);
   const [parseError, setParseError] = useState("");
   const fileRef = useRef<HTMLInputElement | null>(null);
   const readerRef = useRef<FileReader | null>(null);
   const directTabRef = useRef<HTMLButtonElement | null>(null);
   const liveTabRef = useRef<HTMLButtonElement | null>(null);
+  const isSample = sample !== null && sample.text === otlpText && sample.service === (service.trim() || "payments-api");
 
   useEffect(() => {
     return () => {
@@ -210,9 +182,12 @@ export function LiveIngestPanel({
 
   function loadSample() {
     setParseError("");
-    const sample = buildSampleOtlpOutage(service.trim() || "payments-api", peer.trim() || "ledger-service");
-    setOtlpText(JSON.stringify(sample.otlp, null, 2));
-    setSampleChange(sample.change);
+    const sampleService = service.trim() || "payments-api";
+    const generated = buildSampleOtlpOutage(sampleService, peer.trim() || "ledger-service");
+    const text = JSON.stringify(generated.otlp, null, 2);
+    setOtlpText(text);
+    setSample({ text, service: sampleService, change: generated.change });
+    setIncludeChange(false);
   }
 
   function handleFileUpload(file: File | undefined) {
@@ -229,7 +204,7 @@ export function LiveIngestPanel({
       if (readerRef.current !== reader) return;
       readerRef.current = null;
       setOtlpText(String(reader.result ?? ""));
-      setSampleChange(null);
+      setSample(null);
     };
     reader.onerror = () => {
       if (readerRef.current !== reader) return;
@@ -270,14 +245,11 @@ export function LiveIngestPanel({
       return;
     }
     const cleanService = service.trim() || "payments-api";
-    const changes = includeChange
-      ? [sampleChange ?? buildSampleOtlpOutage(cleanService, peer.trim() || "ledger-service").change]
-      : undefined;
     onIngestOtlp({
       service: cleanService,
       title: title.trim() || `OTLP Ingest · ${cleanService}`,
       otlp: parsed as Record<string, unknown>,
-      changes,
+      ...(isSample ? { source: "synthetic" as const, ...(includeChange ? { changes: [sample.change] } : {}) } : {}),
     });
   }
 
@@ -350,7 +322,7 @@ export function LiveIngestPanel({
           </label>
           <label>
             <span>Upstream peer (optional change)</span>
-            <input value={peer} onChange={(e) => { setPeer(e.target.value); setSampleChange(null); }} maxLength={64} />
+            <input value={peer} onChange={(e) => { setPeer(e.target.value); setIncludeChange(false); }} maxLength={64} />
           </label>
           <label>
             <span>Incident title</span>
@@ -376,10 +348,10 @@ export function LiveIngestPanel({
               handleFileUpload(file);
             }}
           />
-          <label className="checkbox-inline">
+          {isSample && <label className="checkbox-inline">
             <input type="checkbox" checked={includeChange} onChange={(e) => setIncludeChange(e.target.checked)} />
-            <span>Attach recent <code>DestinationRule</code> diff (<code>200 → 20</code>)</span>
-          </label>
+            <span>Attach synthetic <code>DestinationRule</code> diff to this sample</span>
+          </label>}
         </div>
 
         <label className="ingest-textarea-label">
@@ -387,7 +359,7 @@ export function LiveIngestPanel({
           <textarea
             rows={8}
             value={otlpText}
-            onChange={(e) => { setOtlpText(e.target.value); setSampleChange(null); }}
+            onChange={(e) => { setOtlpText(e.target.value); setIncludeChange(false); }}
             placeholder='{"resourceSpans":[...],"resourceMetrics":[...],"resourceLogs":[...]}'
             spellCheck={false}
           />
@@ -398,7 +370,7 @@ export function LiveIngestPanel({
         <div className="decision-actions">
           <button type="submit" className="control primary" disabled={busy || !otlpText.trim()}>
             <PlayIcon size={13} />
-            <span>{busy ? "Analyzing…" : "Ingest OTLP & analyze"}</span>
+            <span>{busy ? "Analyzing…" : isSample ? "Analyze synthetic OTLP sample" : "Ingest OTLP & analyze"}</span>
           </button>
           <span className="muted mono" style={{ alignSelf: "center" }}>POST /incidents/ingest/otlp · max 2 MiB</span>
         </div>

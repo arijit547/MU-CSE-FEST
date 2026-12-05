@@ -117,7 +117,7 @@ def collect_git_yaml_changes(
                 "author": meta["author"],
                 "committed_at": meta["committed_at"],
                 "merged_at": meta["merged_at"],
-                "synced_at": synced_at or meta["merged_at"],
+                **({"synced_at": synced_at} if synced_at else {}),
                 "source": "gitops" if synced_at else "git",
             }
             events.append(record)

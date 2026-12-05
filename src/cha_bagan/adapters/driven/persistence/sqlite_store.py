@@ -107,6 +107,13 @@ class SQLiteAuditStore:
                             argocd_app TEXT,
                             sync_status TEXT
                         );
+                        CREATE TABLE IF NOT EXISTS gitops_rollouts (
+                            commit_sha TEXT NOT NULL,
+                            scope TEXT NOT NULL,
+                            synced_at_epoch REAL NOT NULL,
+                            payload TEXT NOT NULL,
+                            PRIMARY KEY (commit_sha, scope, synced_at_epoch)
+                        );
                     """)
                     connection.executescript(SCHEMA)
                     cols = {
@@ -124,7 +131,7 @@ class SQLiteAuditStore:
                     # Backfill commit_sha / synced_at_epoch on pre-existing DB rows
                     unbackfilled = connection.execute(
                         "SELECT id, synced_at, synced_at_epoch, commit_sha, payload FROM change_events "
-                        "WHERE commit_sha IS NULL OR synced_at_epoch = 0.0"
+                        "WHERE commit_sha IS NULL OR (synced_at_epoch = 0.0 AND synced_at != '')"
                     ).fetchall()
                     for row_id, row_synced, row_epoch, row_sha, raw_payload in unbackfilled:
                         try:
@@ -184,12 +191,14 @@ class SQLiteAuditStore:
         connection.executemany("INSERT INTO incident_events (incident_id, payload) VALUES (?, ?)",
                             [(incident_id, json.dumps(event, allow_nan=False)) for event in events])
 
-    def create(self, incident: dict, events: list[dict]) -> dict:
+    def create(self, incident: dict, events: list[dict], *, changes: list[dict] | None = None) -> dict:
         incident_id = incident["incident_id"]
         with self.connection(write=True) as connection:
             change = connection.execute("INSERT OR IGNORE INTO incidents_view VALUES (?, ?)",
                                         (incident_id, json.dumps(incident, allow_nan=False)))
             if change.rowcount:
+                for event in changes or ():
+                    self._save_change_event(connection, event)
                 self._append(connection, incident_id, events)
                 return incident
             return self._load(connection, incident_id)
@@ -380,88 +389,88 @@ class SQLiteAuditStore:
                 list(values.items()),
             )
 
-    def save_change_event(self, event: dict) -> dict:
+    @staticmethod
+    def _write_change(connection: sqlite3.Connection, record: dict, synced_at: str | None) -> None:
+        service = record.get("service") or record.get("host") or record.get("object_name")
+        connection.execute(
+            """
+            INSERT INTO change_events (id, service, commit_sha, synced_at, synced_at_epoch, payload)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET service = excluded.service, commit_sha = excluded.commit_sha,
+                synced_at = excluded.synced_at, synced_at_epoch = excluded.synced_at_epoch, payload = excluded.payload
+            """,
+            (record["id"], str(service) if service else None, record.get("commit_sha"), synced_at or "",
+             _parse_iso_epoch(synced_at) if synced_at else 0, json.dumps(record, allow_nan=False)),
+        )
+
+    @staticmethod
+    def _rollout_matches(change: dict, rollout: dict) -> bool:
+        for key in ("argocd_app", "environment", "cluster"):
+            if change.get(key) and change[key] != rollout.get(key):
+                return False
+        resources = rollout.get("resources") or ()
+        if not resources:
+            return not change.get("namespace") or bool(change.get("argocd_app"))
+        return any(
+            resource.get("object_kind") == change.get("object_kind")
+            and resource.get("object_name") == change.get("object_name")
+            and (not change.get("namespace") or resource.get("namespace") == change.get("namespace"))
+            for resource in resources
+        )
+
+    def _save_deployed_change(self, connection: sqlite3.Connection, change: dict, rollout: dict) -> dict:
+        # Keep the observed deployment immutable across syncs to different applications or environments.
+        scope_fields = {key: rollout[key] for key in ("argocd_app", "environment", "cluster", "sync_status")
+                        if rollout.get(key)}
+        evidence_key = json.dumps({
+            "change": change["id"],
+            "scope": [rollout.get(key) for key in ("argocd_app", "environment", "cluster")],
+            "synced_at": rollout["synced_at"],
+        }, sort_keys=True)
+        deployed = {
+            **change, **scope_fields, "id": "CHG-" + hashlib.sha256(evidence_key.encode()).hexdigest()[:16],
+            "source": "gitops", "gitops_synced": True, "git_change_id": change["id"],
+            "commit_sha": max((change.get("commit_sha", ""), rollout["commit_sha"]), key=len),
+            "synced_at": rollout["synced_at"],
+        }
+        self._write_change(connection, deployed, rollout["synced_at"])
+        return deployed
+
+    def _save_change_event(self, connection: sqlite3.Connection, event: dict) -> dict:
         record = dict(event)
-        if not isinstance(record.get("id"), str) or not record["id"].strip():
-            canonical = json.dumps(record, sort_keys=True, separators=(",", ":"), allow_nan=False)
-            record["id"] = "CHG-" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:10]
         if "path" not in record and isinstance(record.get("file"), str):
             record["path"] = record["file"]
-        synced_raw = str(record.get("synced_at") or record.get("merged_at") or record.get("committed_at") or "")
-        synced_epoch = _parse_iso_epoch(synced_raw)
-        synced_utc = datetime.fromtimestamp(synced_epoch, tz=UTC).isoformat()
-        record["synced_at"] = synced_utc
-        service = record.get("service") or record.get("host") or record.get("object_name")
-        commit_sha_raw = record.get("commit_sha")
-        commit_sha = str(commit_sha_raw).strip().lower() if isinstance(commit_sha_raw, str) and commit_sha_raw.strip() else None
-        if commit_sha is not None:
-            record["commit_sha"] = commit_sha
+        sha = record.get("commit_sha")
+        if isinstance(sha, str) and sha.strip():
+            sha = record["commit_sha"] = sha.strip().lower()
+        else:
+            sha = None
+        pending_git = str(record.get("source") or "").lower() == "git" and not record.get("gitops_synced")
+        synced_at = record.get("synced_at") if not pending_git else None
+        if synced_at:
+            synced_at = datetime.fromtimestamp(_parse_iso_epoch(synced_at), tz=UTC).isoformat()
+        record["synced_at"] = synced_at
+        if not isinstance(record.get("id"), str) or not record["id"].strip():
+            canonical = json.dumps(record, sort_keys=True, separators=(",", ":"), allow_nan=False)
+            record["id"] = "CHG-" + hashlib.sha256(canonical.encode()).hexdigest()[:10]
+        self._write_change(connection, record, synced_at)
+        if not sha or not pending_git:
+            return record
+        selector, args = _commit_selector(sha)
+        rollouts = connection.execute(
+            f"SELECT commit_sha, payload FROM gitops_rollouts WHERE {selector} ORDER BY synced_at_epoch DESC", args,
+        ).fetchall()
+        deployed = []
+        for candidate_sha, payload in rollouts:
+            rollout = json.loads(payload)
+            if _same_commit(sha, candidate_sha) and self._rollout_matches(record, rollout):
+                deployed.append(self._save_deployed_change(connection, record, rollout))
+        scopes = {(item.get("argocd_app"), item.get("environment"), item.get("cluster")) for item in deployed}
+        return deployed[0] if len(scopes) == 1 else record
+
+    def save_change_event(self, event: dict) -> dict:
         with self.connection(write=True) as connection:
-            existing_row = connection.execute(
-                "SELECT commit_sha, synced_at, synced_at_epoch, payload FROM change_events WHERE id = ?",
-                (record["id"],),
-            ).fetchone()
-            if existing_row is not None:
-                ex_sha, ex_synced, ex_epoch, ex_payload_raw = existing_row
-                try:
-                    ex_data = json.loads(ex_payload_raw)
-                except json.JSONDecodeError:
-                    ex_data = {}
-                # Preserve Argo CD / GitOps enrichment across GitHub webhook redeliveries or CI re-runs.
-                if ex_data.get("gitops_synced") and not record.get("gitops_synced"):
-                    record["gitops_synced"] = True
-                    if ex_data.get("source") == "gitops":
-                        record["source"] = "gitops"
-                    for keep_key in ("argocd_app", "sync_status"):
-                        if ex_data.get(keep_key) and not record.get(keep_key):
-                            record[keep_key] = ex_data[keep_key]
-                    if ex_epoch > synced_epoch:
-                        synced_epoch = ex_epoch
-                        synced_utc = ex_synced
-                        record["synced_at"] = synced_utc
-                    if isinstance(ex_sha, str) and (commit_sha is None or len(ex_sha) > len(commit_sha)):
-                        commit_sha = ex_sha
-                        record["commit_sha"] = ex_sha
-            if commit_sha is not None and record.get("source") in (None, "git"):
-                selector, args = _commit_selector(commit_sha)
-                syncs = connection.execute(
-                    f"SELECT * FROM gitops_syncs WHERE {selector} ORDER BY synced_at_epoch DESC, commit_sha", args,
-                )
-                for sync_sha, sync_time, sync_epoch, app, status in syncs:
-                    if not _same_commit(commit_sha, sync_sha):
-                        continue
-                    if not record.get("gitops_synced") or sync_epoch >= synced_epoch:
-                        synced_epoch, synced_utc = sync_epoch, sync_time
-                        record.update(source="gitops", gitops_synced=True, synced_at=sync_time)
-                        if app:
-                            record["argocd_app"] = app
-                        if status:
-                            record["sync_status"] = status
-                        if len(sync_sha) > len(commit_sha):
-                            commit_sha = sync_sha
-                            record["commit_sha"] = sync_sha
-                    break
-            connection.execute(
-                """
-                INSERT INTO change_events (id, service, commit_sha, synced_at, synced_at_epoch, payload)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET
-                    service = excluded.service,
-                    commit_sha = excluded.commit_sha,
-                    synced_at = excluded.synced_at,
-                    synced_at_epoch = excluded.synced_at_epoch,
-                    payload = excluded.payload
-                """,
-                (
-                    record["id"],
-                    str(service) if service else None,
-                    commit_sha,
-                    synced_utc,
-                    synced_epoch,
-                    json.dumps(record, allow_nan=False),
-                ),
-            )
-        return record
+            return self._save_change_event(connection, event)
 
     def mark_change_synced(
         self,
@@ -470,53 +479,39 @@ class SQLiteAuditStore:
         *,
         argocd_app: str | None = None,
         sync_status: str | None = None,
+        resources: list[dict] | None = None,
     ) -> list[dict]:
         needle = commit_sha.strip().lower()
         if not needle:
             return []
         synced_epoch = _parse_iso_epoch(synced_at)
         synced_utc = datetime.fromtimestamp(synced_epoch, tz=UTC).isoformat()
+        groups: dict[tuple, list[dict]] = {}
+        for resource in resources or [{}]:
+            key = (resource.get("environment"), resource.get("cluster"))
+            groups.setdefault(key, []).append(resource)
+        deployed = []
         with self.connection(write=True) as connection:
-            connection.execute("""
-                INSERT INTO gitops_syncs VALUES (?, ?, ?, ?, ?) ON CONFLICT(commit_sha) DO UPDATE SET
-                    synced_at = excluded.synced_at, synced_at_epoch = excluded.synced_at_epoch,
-                    argocd_app = excluded.argocd_app, sync_status = excluded.sync_status
-                WHERE excluded.synced_at_epoch >= gitops_syncs.synced_at_epoch
-            """, (needle, synced_utc, synced_epoch, argocd_app, sync_status))
             selector, args = _commit_selector(needle)
             rows = connection.execute(
-                f"SELECT id, commit_sha, synced_at_epoch, payload FROM change_events WHERE {selector} "
-                "ORDER BY synced_at_epoch DESC", args,
+                f"SELECT commit_sha, payload FROM change_events WHERE ({selector}) "
+                "AND json_extract(payload, '$.source') = 'git'", args,
             ).fetchall()
-            updated: list[dict] = []
-            for row_id, stored_sha, stored_epoch, payload_raw in rows:
-                if not _same_commit(stored_sha, needle):
-                    continue
-                record = json.loads(payload_raw)
-                if record.get("gitops_synced") and stored_epoch > synced_epoch:
-                    updated.append(record)
-                    continue
-                record["synced_at"] = synced_utc
-                record["gitops_synced"] = True
-                if not record.get("source") or record.get("source") == "git":
-                    record["source"] = "gitops"
-                if argocd_app:
-                    record["argocd_app"] = argocd_app
-                if sync_status:
-                    record["sync_status"] = sync_status
-                if len(needle) > len(stored_sha):
-                    record["commit_sha"] = needle
-                    stored_sha = needle
+            for (environment, cluster), group in groups.items():
+                scope = json.dumps([argocd_app, environment, cluster])
+                rollout = {
+                    "commit_sha": needle, "synced_at": synced_utc, "argocd_app": argocd_app, "sync_status": sync_status,
+                    "environment": environment, "cluster": cluster, "resources": [resource for resource in group if resource],
+                }
                 connection.execute(
-                    """
-                    UPDATE change_events
-                    SET commit_sha = ?, synced_at = ?, synced_at_epoch = ?, payload = ?
-                    WHERE id = ?
-                    """,
-                    (stored_sha, synced_utc, synced_epoch, json.dumps(record, allow_nan=False), row_id),
+                    "INSERT OR REPLACE INTO gitops_rollouts VALUES (?, ?, ?, ?)",
+                    (needle, scope, synced_epoch, json.dumps(rollout, allow_nan=False)),
                 )
-                updated.append(record)
-            return updated
+                for stored_sha, payload in rows:
+                    record = json.loads(payload)
+                    if _same_commit(stored_sha, needle) and self._rollout_matches(record, rollout):
+                        deployed.append(self._save_deployed_change(connection, record, rollout))
+        return deployed
 
     def list_change_events(self, start_iso: str, end_iso: str, *, service: str | None = None) -> list[dict]:
         start_epoch = _parse_iso_epoch(start_iso)
@@ -526,7 +521,8 @@ class SQLiteAuditStore:
                 rows = connection.execute(
                     """
                     SELECT payload FROM change_events
-                    WHERE synced_at_epoch >= ? AND synced_at_epoch <= ?
+                    WHERE synced_at_epoch > 0 AND synced_at_epoch >= ? AND synced_at_epoch <= ?
+                      AND COALESCE(json_extract(payload, '$.source'), '') != 'git'
                       AND (service IS NULL OR service = ?)
                     ORDER BY synced_at_epoch DESC
                     LIMIT 200
@@ -537,13 +533,20 @@ class SQLiteAuditStore:
                 rows = connection.execute(
                     """
                     SELECT payload FROM change_events
-                    WHERE synced_at_epoch >= ? AND synced_at_epoch <= ?
+                    WHERE synced_at_epoch > 0 AND synced_at_epoch >= ? AND synced_at_epoch <= ?
+                      AND COALESCE(json_extract(payload, '$.source'), '') != 'git'
                     ORDER BY synced_at_epoch DESC
                     LIMIT 200
                     """,
                     (start_epoch, end_epoch),
                 )
-            return [json.loads(row[0]) for row in rows]
+            records = [json.loads(row[0]) for row in rows]
+        def identity(item: dict) -> tuple:
+            return tuple(item.get(key) for key in (
+                "commit_sha", "object_kind", "object_name", "namespace", "argocd_app", "environment", "cluster", "synced_at",
+            ))
+        exact = {identity(item) for item in records if item.get("fields")}
+        return [item for item in records if item.get("fields") or identity(item) not in exact]
 
     def ping(self) -> bool:
         try:
@@ -567,6 +570,7 @@ class SQLiteAuditStore:
             connection.execute("DELETE FROM action_receipts")
             connection.execute("DELETE FROM change_events")
             connection.execute("DELETE FROM gitops_syncs")
+            connection.execute("DELETE FROM gitops_rollouts")
             connection.execute("DELETE FROM dashboard_events")
             connection.execute("DELETE FROM dashboard_workers")
             connection.execute("DELETE FROM dashboard_platform")

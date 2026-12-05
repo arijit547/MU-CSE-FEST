@@ -45,6 +45,14 @@ def classify_severity(result: dict, cause: dict | None = None) -> tuple[str, str
     return "SEV-3", "No eligible request failures were observed in the display window."
 
 
+def incident_identifier(bundle: FixtureBundle, replay_scope: tuple[str, bool] | None = None) -> str:
+    identity = ":".join(bundle.provenance[key] for key in ("source_profile", "dataset_id", "sha256"))
+    if replay_scope is not None:
+        level, kill_switch_active = replay_scope
+        identity = f"{identity}:replay:{level}:{int(kill_switch_active)}"
+    return "INC-" + sha256(identity.encode()).hexdigest()[:16]
+
+
 def collect_incident(
     bundle: FixtureBundle,
     slo: dict,
@@ -55,10 +63,11 @@ def collect_incident(
     autonomy_level: str = "L2",
     kill_switch_active: bool = False,
     remediation_mode: str = "simulated",
+    *,
+    incident_id: str | None = None,
 ) -> tuple[dict, list[dict]]:
     provenance = bundle.provenance
-    identity = ":".join(provenance[key] for key in ("source_profile", "dataset_id", "sha256"))
-    incident_id = "INC-" + sha256(identity.encode()).hexdigest()[:16]
+    incident_id = incident_id or incident_identifier(bundle)
     eff_autonomy = effective_autonomy(autonomy_level, kill_switch_active)
     injection_flags = scan_untrusted_inputs(bundle)
     result = evaluate(bundle, slo)

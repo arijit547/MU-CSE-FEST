@@ -330,23 +330,24 @@ def evaluate_verification_hold(
         cause_removed = False
 
     post_action = post_bundle.start >= action_at
-    is_live_sampled = post_bundle.provenance.get("source_profile") in ("live_otel", "otlp_direct")
-    if is_live_sampled:
+    is_live = post_bundle.provenance.get("source_profile") in ("live_otel", "otlp_direct", "synthetic_otlp")
+    sli = post_slo["sli"]
+    if post_bundle.request_counts is not None:
+        hold_elapsed_seconds = sli["continuous_coverage_seconds"]
+    elif is_live:
         req_times = [r.timestamp for r in post_bundle.requests if r.timestamp >= action_at]
         hold_elapsed_seconds = (max(req_times) - min(req_times)).total_seconds() if len(req_times) >= 2 else 0.0
     else:
         hold_elapsed_seconds = (post_bundle.end - post_bundle.start).total_seconds()
     hold_satisfied = hold_elapsed_seconds >= hold_seconds
 
-    sli = post_slo["sli"]
     objective = sli["objective"]
     observed = sli["edge"]["availability"]
-    coverage_ok = sli["coverage_status"] == "AVAILABLE" or (
-        is_live_sampled
-        and not post_bundle.provenance.get("degraded_mode")
-        and sli["edge"]["count"] >= 5
-        and hold_satisfied
-    )
+    coverage_ok = sli["coverage_status"] == "AVAILABLE"
+    if is_live:
+        coverage_ok = (sli.get("measurement_basis") == "observed_counters"
+                       and not post_bundle.provenance.get("degraded_mode")
+                       and sli["edge"]["count"] >= 5 and hold_satisfied)
 
     affected_routes = incident["impact"]["routes"]
     observed_routes = post_slo["impact"]["eligible_routes"]
@@ -413,4 +414,5 @@ def evaluate_verification_hold(
         "objective": objective,
         "affected_routes_observed": affected_routes_observed,
         "observed_requests": sli["edge"]["count"],
+        "coverage_ok": coverage_ok,
     }

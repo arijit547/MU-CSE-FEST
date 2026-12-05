@@ -62,6 +62,7 @@ services:
     command: ["-config.file=/etc/loki/local-config.yaml"]
     ports:
       - "127.0.0.1:3100:3100"
+    networks: [default, backend]
     cap_drop:
       - ALL
     security_opt:
@@ -75,6 +76,7 @@ services:
         target: /etc/tempo.yaml
     ports:
       - "127.0.0.1:3200:3200"
+    networks: [default, backend]
     cap_drop:
       - ALL
     security_opt:

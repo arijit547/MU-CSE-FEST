@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import math
 import re
+from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from typing import Any
@@ -16,11 +17,18 @@ from cha_bagan.adapters.driven.telemetry.live_query_adapters import (
     parse_log_line,
     parse_otlp_attr_value,
 )
-from cha_bagan.domain.models import FixtureBundle, RequestObservation
+from cha_bagan.adapters.driven.telemetry.request_counters import (
+    is_request_counter,
+    request_counter_intervals,
+)
+from cha_bagan.domain.models import (
+    FixtureBundle,
+    RequestCountInterval,
+    RequestObservation,
+)
 
 MAX_OTLP_RECORDS = 5000
 _MAX_CONTAINER_ITERATIONS = 10_000
-_MAX_SYNTHETIC_METRIC_REQUESTS = 1000
 _MAX_ATTR_COUNT = 64
 _MAX_STRING_LEN = 4096
 _MIN_VALID_EPOCH = 0.0
@@ -204,8 +212,10 @@ def parse_otlp_http_payload(
     metrics: list[dict[str, Any]] = []
     logs: list[dict[str, Any]] = []
     timestamps: list[float] = []
+    counter_ends: list[float] = []
     detected_service: str | None = None
     container_steps = 0
+    contains_synthetic = False
 
     def _bump_container() -> None:
         nonlocal container_steps
@@ -214,10 +224,13 @@ def parse_otlp_http_payload(
             raise ValueError(f"OTLP container count exceeds maximum ({_MAX_CONTAINER_ITERATIONS}).")
 
     def _resource_attrs(container: dict[str, Any]) -> dict[str, Any]:
+        nonlocal contains_synthetic
         res = container.get("resource")
         if not isinstance(res, dict):
             return {}
-        return normalize_semconv_labels(otlp_attributes_to_dict(res.get("attributes")))
+        attrs = normalize_semconv_labels(otlp_attributes_to_dict(res.get("attributes")))
+        contains_synthetic = contains_synthetic or _to_bool(attrs.get("cha_bagan.synthetic"))
+        return attrs
 
     # 1. resourceSpans
     raw_rs = payload.get("resourceSpans")
@@ -322,12 +335,17 @@ def parse_otlp_http_payload(
                 m_name = _canonical_metric_name(metric.get("name") or "")
                 if m_name == "unknown_metric":
                     continue
-                data_points: list[dict[str, Any]] = []
+                data_points: list[tuple[str, str, dict[str, Any]]] = []
                 for container_key in ("sum", "gauge", "histogram", "summary"):
                     container = metric.get(container_key)
                     if isinstance(container, dict) and isinstance(container.get("dataPoints"), list):
-                        data_points.extend(dp for dp in container["dataPoints"] if isinstance(dp, dict))
-                for dp in data_points:
+                        temporality = str(container.get("aggregationTemporality") or "").upper()
+                        mode = {"1": "delta", "2": "cumulative", "AGGREGATION_TEMPORALITY_DELTA": "delta",
+                                "AGGREGATION_TEMPORALITY_CUMULATIVE": "cumulative"}.get(temporality, "unknown")
+                        if container_key == "sum" and container.get("isMonotonic") is False:
+                            mode = "unknown"
+                        data_points.extend((container_key, mode, dp) for dp in container["dataPoints"] if isinstance(dp, dict))
+                for kind, mode, dp in data_points:
                     if len(metrics) >= MAX_OTLP_RECORDS:
                         raise ValueError(f"OTLP metric datapoint count exceeds maximum ({MAX_OTLP_RECORDS}).")
                     dp_attrs = _sanitize_value(
@@ -337,22 +355,22 @@ def parse_otlp_http_payload(
                         dp_attrs["service"] = svc or default_service
                     ts_epoch = _ns_to_epoch(dp.get("timeUnixNano"), fallback_now)
                     timestamps.append(ts_epoch)
-                    raw_val = dp.get("asDouble")
-                    if raw_val is None:
-                        raw_val = dp.get("asInt")
-                    if raw_val is None:
-                        raw_val = dp.get("sum")
-                    if raw_val is None:
-                        raw_val = dp.get("count")
+                    origin = _ns_to_epoch(dp["startTimeUnixNano"], ts_epoch) if dp.get("startTimeUnixNano") else None
+                    if mode == "delta" and origin is not None:
+                        timestamps.append(origin)
+                    raw_val = dp.get("asDouble", dp.get("asInt")) if kind in ("sum", "gauge") else dp.get("count")
                     val = _to_float_or_none(raw_val)
                     if val is None:
                         continue
+                    if mode in ("delta", "cumulative") and is_request_counter(m_name):
+                        counter_ends.append(ts_epoch)
                     metrics.append(
                         {
                             "name": m_name,
                             "metric": m_name,
                             "labels": dp_attrs,
-                            "values": [{"timestamp": ts_epoch, "value": val}],
+                            "temporality": mode,
+                            "values": [{"timestamp": ts_epoch, "value": val, "start": origin}],
                         }
                     )
 
@@ -420,7 +438,9 @@ def parse_otlp_http_payload(
 
     if timestamps:
         win_start = min(timestamps)
-        win_end = max(max(timestamps) + 1.0, win_start + 1.0)
+        # The last counter timestamp closes a measured interval. Do not add a padding second to it.
+        win_end = max(counter_ends) if counter_ends else max(timestamps) + 1.0
+        win_end = max(win_end, win_start + 1.0)
     else:
         win_end = fallback_now
         win_start = max(0.0, fallback_now - 300.0)
@@ -436,6 +456,7 @@ def parse_otlp_http_payload(
         "gap_codes": [],
         "degraded_mode": False,
         "adapter_status": {"otlp_direct": "ok"},
+        "contains_synthetic": contains_synthetic,
     }
 
 
@@ -448,9 +469,8 @@ def _extract_observations(
     end_epoch: float,
     spans: list[dict[str, Any]],
     logs: list[dict[str, Any]],
-    metrics: list[dict[str, Any]],
 ) -> tuple[tuple[RequestObservation, ...], float, float]:
-    """Derive RequestObservation records from spans (preferred), logs, or metric totals."""
+    """Derive evidence samples from spans and logs. Counters are stored as intervals."""
     raw_items: list[tuple[float, str, str, str, int, bool, bool, float]] = []
 
     server_spans = [
@@ -510,38 +530,12 @@ def _extract_observations(
             latency_ms = max(0.0, _to_float_or_none(merged.get("latency_ms") or merged.get("duration_ms")) or 25.0)
             raw_items.append((ts, route, service, outcome, attempt, is_canary, mesh_rejected, round(latency_ms, 3)))
 
-    if not raw_items and metrics:
-        total_req = 0.0
-        error_req = 0.0
-        for series in metrics[:MAX_OTLP_RECORDS]:
-            m_name = str(series.get("metric") or series.get("name") or "")
-            pts = _extract_series_values(series)
-            clean_vals = [v for _, v in pts if v >= 0]
-            if not clean_vals:
-                continue
-            sample_val = min(float(_MAX_SYNTHETIC_METRIC_REQUESTS), max(clean_vals))
-            if "error" in m_name:
-                error_req = min(float(_MAX_SYNTHETIC_METRIC_REQUESTS), error_req + sample_val)
-            elif "http_requests_total" in m_name or "http_server_request" in m_name:
-                total_req = min(float(_MAX_SYNTHETIC_METRIC_REQUESTS), total_req + sample_val)
-        synth_total = int(min(_MAX_SYNTHETIC_METRIC_REQUESTS, round(max(total_req, error_req))))
-        synth_err = int(min(synth_total, round(error_req)))
-        if synth_total > 0:
-            span_sec = max(1.0, end_epoch - start_epoch - 1.0)
-            for idx in range(synth_total):
-                ts = start_epoch + (span_sec * idx) / max(1, synth_total)
-                outcome = "error" if idx >= (synth_total - synth_err) else "success"
-                raw_items.append((ts, "/", service, outcome, 1, False, False, 50.0))
-
     raw_items.sort(key=lambda item: item[0])
 
     eff_start = _validate_epoch(start_epoch, "start")
     eff_end = _validate_epoch(end_epoch, "end")
-    if raw_items:
-        eff_start = min(eff_start, raw_items[0][0])
-        eff_end = max(eff_end, raw_items[-1][0] + 1.0)
     if eff_end <= eff_start:
-        eff_end = eff_start + 60.0
+        raise ValueError("Telemetry window end must be after its start.")
 
     observations = tuple(
         RequestObservation(
@@ -557,6 +551,7 @@ def _extract_observations(
             latency_ms=latency_ms,
         )
         for idx, (ts, route, svc, outcome, attempt, is_canary, mesh_rejected, latency_ms) in enumerate(raw_items, 1)
+        if eff_start <= ts < eff_end
     )
     return observations, eff_start, eff_end
 
@@ -699,6 +694,7 @@ def _finalize_bundle(
     records: dict[str, list[dict[str, Any]]],
     correlated: dict[str, Any],
     title: str | None,
+    request_counts: tuple[RequestCountInterval, ...] | None = None,
 ) -> FixtureBundle:
     dataset_id = f"LIVE-{service}"
     fingerprint_payload = {
@@ -707,12 +703,13 @@ def _finalize_bundle(
         "start": start_dt.isoformat(),
         "end": end_dt.isoformat(),
         "request_count": len(observations),
+        "request_counts": [asdict(item) for item in request_counts] if request_counts is not None else None,
         "records": records,
     }
     digest = sha256(
         json.dumps(fingerprint_payload, sort_keys=True, allow_nan=False, default=str).encode("utf-8")
     ).hexdigest()
-    label = "Live OTel" if source_profile == "live_otel" else "OTLP Direct"
+    label = {"live_otel": "Live OTel", "synthetic_otlp": "Synthetic Dev"}.get(source_profile, "OTLP Direct")
     provenance = {
         "source_profile": source_profile,
         "label": label,
@@ -722,7 +719,8 @@ def _finalize_bundle(
         "generator": "live_bundle_builder",
         "file": f"{source_profile}:{service}",
         "title": _sanitize_text(title, max_len=128) if title else f"{label} · {service}",
-        "official_status": "live",
+        "official_status": "SELF_GENERATED_SYNTHETIC" if source_profile == "synthetic_otlp" else "live",
+        "deployment_scope": correlated.get("deployment_scope", {}),
         "sha256": digest,
         "adapter_status": dict(correlated.get("adapter_status") or {}),
         "degraded_mode": bool(correlated.get("degraded_mode", False)),
@@ -734,6 +732,7 @@ def _finalize_bundle(
         end=end_dt,
         requests=observations,
         records=records,
+        request_counts=request_counts,
     )
 
 
@@ -759,8 +758,22 @@ def build_bundle_from_correlated(
         end_epoch=_validate_epoch(float(end), "end"),
         spans=list(correlated.get("spans") or []),
         logs=list(correlated.get("logs") or []),
-        metrics=list(correlated.get("metrics") or []),
     )
+    metrics = list(correlated.get("metrics") or ())[:MAX_OTLP_RECORDS]
+    counts = request_counter_intervals(metrics, service, eff_start, eff_end)
+    scope_evidence = [item.get("labels") or {} for item in metrics] + [
+        span.get("attributes") or {} for span in correlated.get("spans") or () if span.get("service") == service
+    ]
+    scope: dict[str, Any] = {}
+    for key, aliases in (("environment", ("deployment.environment.name", "deployment_environment_name", "environment")),
+                         ("cluster", ("k8s.cluster.name", "k8s_cluster_name", "cluster"))):
+        present = {str(labels[alias]) for labels in scope_evidence for alias in aliases if labels.get(alias)}
+        if len(present) == 1:
+            scope[key] = present.pop()
+        elif len(present) > 1:
+            scope["ambiguous"] = True
+    if scope.get("ambiguous"):
+        counts = ()
     start_dt = datetime.fromtimestamp(eff_start, tz=UTC)
     end_dt = datetime.fromtimestamp(eff_end, tz=UTC)
     records = _build_records(
@@ -778,8 +791,9 @@ def build_bundle_from_correlated(
         end_dt=end_dt,
         observations=observations,
         records=records,
-        correlated=correlated,
+        correlated={**correlated, "deployment_scope": scope},
         title=title,
+        request_counts=counts if counts or scope.get("ambiguous") or source_profile == "live_otel" else None,
     )
 
 
@@ -801,7 +815,7 @@ def build_bundle_from_otlp(
         parsed,
         changes=changes,
         title=title or f"OTLP Ingest · {target_service}",
-        source_profile="otlp_direct",
+        source_profile="synthetic_otlp" if parsed["contains_synthetic"] else "otlp_direct",
     )
 
 
@@ -822,6 +836,7 @@ def attach_changes(bundle: FixtureBundle, changes: list[dict[str, Any]]) -> Fixt
         "adapter_status": bundle.provenance.get("adapter_status", {}),
         "degraded_mode": bundle.provenance.get("degraded_mode", False),
         "gap_codes": bundle.provenance.get("gap_codes", []),
+        "deployment_scope": bundle.provenance.get("deployment_scope", {}),
     }
     return _finalize_bundle(
         service=str(bundle.provenance.get("service") or "payments-api"),
@@ -832,6 +847,7 @@ def attach_changes(bundle: FixtureBundle, changes: list[dict[str, Any]]) -> Fixt
         records=records,
         correlated=correlated_stub,
         title=bundle.provenance.get("title"),
+        request_counts=bundle.request_counts,
     )
 
 
@@ -857,6 +873,10 @@ def serialize_bundle_snapshot(bundle: FixtureBundle) -> dict[str, Any]:
             for r in bundle.requests
         ],
         "records": bundle.records,
+        "request_counts": None if bundle.request_counts is None else [
+            {**asdict(item), "start": item.start.isoformat(), "end": item.end.isoformat()}
+            for item in bundle.request_counts
+        ],
     }
 
 
@@ -881,12 +901,20 @@ def deserialize_bundle_snapshot(snapshot: dict[str, Any]) -> FixtureBundle:
         )
         for item in snapshot.get("requests", ())
     )
+    raw_counts = snapshot.get("request_counts")
+    counts = None if raw_counts is None else tuple(RequestCountInterval(
+        datetime.fromisoformat(item["start"]), datetime.fromisoformat(item["end"]),
+        item["total"], item["errors"], item["route"], tuple(item["exclusions"]),
+    ) for item in raw_counts)
+    if counts is None and snapshot["provenance"].get("source_profile") == "live_otel":
+        counts = ()
     return FixtureBundle(
         provenance=dict(snapshot["provenance"]),
         start=start,
         end=end,
         requests=requests,
         records=dict(snapshot.get("records") or {"metric": [], "log": [], "trace": [], "change": []}),
+        request_counts=counts,
     )
 
 
