@@ -1,6 +1,7 @@
 import argparse
 import json
 import os
+import time
 from pathlib import Path
 
 import uvicorn
@@ -18,6 +19,9 @@ from cha_bagan.adapters.driven.reasoning.rules_reasoning import RulesReasoningAd
 from cha_bagan.adapters.driven.remediation.git_pr_remediation import GitPRRemediation
 from cha_bagan.adapters.driven.remediation.simulated_cluster import SimulatedCluster
 from cha_bagan.adapters.driven.telemetry.fixture_catalog import FixtureCatalog
+from cha_bagan.adapters.driven.telemetry.live_bundle_builder import (
+    LiveTelemetryBundleBuilder,
+)
 from cha_bagan.adapters.driven.telemetry.live_query_adapters import (
     LiveTelemetryCorrelator,
     LokiLogsAdapter,
@@ -26,6 +30,7 @@ from cha_bagan.adapters.driven.telemetry.live_query_adapters import (
 )
 from cha_bagan.adapters.driven.telemetry.seed import SEED, seed_datasets
 from cha_bagan.adapters.driving.api.app import build_http
+from cha_bagan.application.dashboard_stream import DashboardStream
 from cha_bagan.application.incident_service import IncidentService
 from cha_bagan.application.outbox_worker import OutboxWorker
 from cha_bagan.composition.config_loader import ROOT, load_config
@@ -107,6 +112,7 @@ def build_service(
     reasoning = _build_reasoning(reasoning_mode, data)
     remediation = _build_remediation(remediation_mode)
     live_telemetry = _build_live_telemetry(telemetry_mode)
+    telemetry_ingest = LiveTelemetryBundleBuilder()
     notifier = InAppNotifier()
     fault_reasoning = FaultReasoningAdapter(data / "agentic" / "llm-faults.json", fallback=RulesReasoningAdapter())
     monitor = PlatformTelemetryMonitor()
@@ -115,7 +121,7 @@ def build_service(
             fixtures, store, remediation, FixedClock, config,
             reasoning=reasoning, fault_reasoning=fault_reasoning, monitor=monitor,
             outbox=outbox, dispatch_mode=dispatch_mode,
-            live_telemetry=live_telemetry, notifier=notifier,
+            live_telemetry=live_telemetry, telemetry_ingest=telemetry_ingest, notifier=notifier,
         ),
         store,
         fixtures,
@@ -129,8 +135,8 @@ def build_app(
     reasoning_adapter: str | None = None,
     remediation_adapter: str | None = None,
 ):
-    service, _, _ = build_service(data_dir, db_path, recovery_dataset, reasoning_adapter, remediation_adapter)
-    return build_http(service, ROOT / "web" / "dist")
+    service, store, _ = build_service(data_dir, db_path, recovery_dataset, reasoning_adapter, remediation_adapter)
+    return build_http(service, ROOT / "web" / "dist", DashboardStream(store))
 
 
 def main() -> None:
@@ -194,7 +200,7 @@ def main() -> None:
         if args.once:
             print(json.dumps(worker.process_once() or {"status": "IDLE"}))
         else:
-            worker.run_loop()
+            worker.run_loop(heartbeat=lambda: store.dashboard_worker_heartbeat(args.worker_id, time.time()))
         return
     if args.command in ("seed", "reset-seed"):
         manifest = seed_datasets(catalog.path, args.seed)

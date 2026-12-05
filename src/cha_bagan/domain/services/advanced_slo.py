@@ -330,13 +330,23 @@ def evaluate_verification_hold(
         cause_removed = False
 
     post_action = post_bundle.start >= action_at
-    hold_elapsed_seconds = (post_bundle.end - post_bundle.start).total_seconds()
+    is_live_sampled = post_bundle.provenance.get("source_profile") in ("live_otel", "otlp_direct")
+    if is_live_sampled:
+        req_times = [r.timestamp for r in post_bundle.requests if r.timestamp >= action_at]
+        hold_elapsed_seconds = (max(req_times) - min(req_times)).total_seconds() if len(req_times) >= 2 else 0.0
+    else:
+        hold_elapsed_seconds = (post_bundle.end - post_bundle.start).total_seconds()
     hold_satisfied = hold_elapsed_seconds >= hold_seconds
 
     sli = post_slo["sli"]
     objective = sli["objective"]
     observed = sli["edge"]["availability"]
-    coverage_ok = sli["coverage_status"] == "AVAILABLE"
+    coverage_ok = sli["coverage_status"] == "AVAILABLE" or (
+        is_live_sampled
+        and not post_bundle.provenance.get("degraded_mode")
+        and sli["edge"]["count"] >= 5
+        and hold_satisfied
+    )
 
     affected_routes = incident["impact"]["routes"]
     observed_routes = post_slo["impact"]["eligible_routes"]

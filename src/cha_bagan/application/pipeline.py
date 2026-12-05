@@ -258,9 +258,13 @@ def collect_incident(
     }
     events = []
     record(incident, events, "incident_detected", dataset=provenance["dataset_id"], severity=severity)
+    record(incident, events, "telemetry_collected")
+    record(incident, events, "observation_completed")
+    record(incident, events, "slo_evaluated")
     if injection_flags:
         record(incident, events, "prompt_injection_detected", findings=injection_flags)
     transition(incident, events, "ATTRIBUTING", "attribution_started")
+    record(incident, events, "correlation_completed")
     if reused_correction_info is not None:
         record(incident, events, "correction_reused", **reused_correction_info)
     if reasoning_report is not None:

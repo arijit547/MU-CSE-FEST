@@ -131,6 +131,8 @@ export type ReasoningReport = {
   };
 };
 export type Provenance = {
+  source_profile?: string;
+  service?: string;
   label: string; seed: number | null; dataset_id: string; title: string; official_status: string; file: string;
 };
 export type Incident = Slo & {
@@ -198,6 +200,10 @@ export type Receipt = {
   status?: string;
 };
 export type PlatformAlert = { name: string; firing: boolean; reason: string };
+export type DashboardPlatform = { worker_online: boolean; sampled: boolean; degraded_mode: boolean; alerts: string[] };
+export type RecentIncident = { incident_id: string; status: string; severity: string; dataset_id: string };
+export type WorkerJob = { id: number; status: string; attempts: number; updated_at: number };
+
 export type PlatformObservability = {
   availability: number | null;
   degraded_mode: boolean;

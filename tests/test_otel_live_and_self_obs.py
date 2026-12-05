@@ -1271,6 +1271,7 @@ def test_docker_compose_observability_hardening() -> None:
             published_ports.append(port_mapping)
 
     assert sorted(published_ports) == [
+        "127.0.0.1:3001:3000",
         "127.0.0.1:3100:3100",
         "127.0.0.1:3200:3200",
         "127.0.0.1:4317:4317",

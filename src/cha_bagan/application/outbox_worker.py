@@ -323,11 +323,19 @@ class OutboxWorker:
         *,
         poll_interval: float = 0.5,
         max_iterations: int | None = None,
+        heartbeat: Callable[[], None] | None = None,
     ) -> int:
         processed = 0
         iterations = 0
+        last_heartbeat = float("-inf")
         while max_iterations is None or iterations < max_iterations:
             iterations += 1
+            if heartbeat is not None and time.monotonic() - last_heartbeat >= 5:
+                last_heartbeat = time.monotonic()
+                try:
+                    heartbeat()
+                except Exception:
+                    logger.exception("Could not persist outbox worker heartbeat")
             try:
                 result = self.process_once()
             except Exception:

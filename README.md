@@ -56,6 +56,86 @@ Open `http://127.0.0.1:8765` in a browser.
 
 ---
 
+## Live Operator Dashboard
+
+The console refreshes recent incidents, selected incident details, audit history, the latest outbox job, and platform controls as events arrive. Operator actions still use REST. `Connected`, `Reconnecting`, `Disconnected`, and `Polling Fallback` show the connection state. **Refresh dashboard** also works independently of the stream.
+
+### Run locally or with HAProxy
+
+```powershell
+npm.cmd run build --prefix web
+uv run --locked cha-bagan serve --port 8765
+```
+
+For the HA demo, seed the fixtures before bringing up Compose and open [the console through HAProxy](http://127.0.0.1:8080/).
+
+```powershell
+uv run --locked cha-bagan seed
+npm.cmd run build --prefix web
+docker compose -f infra/docker-compose.ha.yml up -d --build
+```
+
+Open the console in two tabs. In one tab, replay Scenario A. Select it from **Open recent incident** in the other tab. Approve and run the action in the first tab. Watch the second tab show the worker result, verification, and closure without reloading. For failover, stop one API container during the flow and keep the same `:8080` URL. Use the dedicated test stack below for a repeatable check that stops the replica currently serving the stream.
+
+### Stream endpoints and authentication
+
+| Endpoint | Response |
+|---|---|
+| `GET /platform/stream` | Named SSE notifications for incidents, platform controls, calibration, health and worker jobs. |
+| `GET /incidents/{incident_id}/stream` | Only the selected incident's SSE notifications, plus dashboard reset. |
+| `GET /platform/dashboard/incidents` | Up to 100 recent incident summaries for the incident picker. |
+| `GET /platform/dashboard/status` | Platform alert/degraded state across recent replica samples and worker heartbeat availability. |
+| `GET /incidents/{incident_id}/worker` | Latest job number, state, attempt count and update time. |
+
+Streams use `text/event-stream`. A notification has a decimal `id`, an `event` name, and JSON `data` containing only the relevant incident ID and audit sequence when available. A new or stale cursor receives a `snapshot` instruction. Reconnects supply `Last-Event-ID`, retry with backoff, and reload the authoritative REST snapshot. After repeated connection failures the UI polls REST every five seconds while still trying SSE. Heartbeat comments default to ten seconds. `.env.example` lists the polling interval and per-process connection limit.
+
+When `CHA_BAGAN_API_TOKEN` is set, both SSE endpoints and their dashboard read endpoints require the operator bearer token. The console prompts for it, keeps it in page memory, and sends it in the `Authorization` header. Roles and incident-level permissions follow the existing API's shared-token model. Use HTTPS when serving the console beyond localhost.
+
+### Browser failover test on an isolated stack
+
+```powershell
+uv run --locked cha-bagan seed
+npm.cmd run build --prefix web
+npm.cmd install --prefix .ops/sse-e2e --no-save --no-package-lock playwright
+$env:NODE_PATH = (Resolve-Path .ops/sse-e2e/node_modules).Path
+$env:CHA_BAGAN_BROWSER_CHANNEL = 'msedge'
+docker compose -p cha-bagan-sse-test -f infra/docker-compose.ha.yml up -d
+node tests/browser/dashboard_ha.mjs
+docker compose -p cha-bagan-sse-test -f infra/docker-compose.ha.yml down
+```
+
+Use an unused host port `8080` and run the dedicated stack with the API token unset for this test. The script resets only the named test stack's data, stops one replica while the browser is connected, checks replay through HAProxy, and checks REST fallback with streams blocked in a second browser tab. Set `CHA_BAGAN_BROWSER_CHANNEL` for an installed Chrome/Edge channel, or install Playwright Chromium and leave it unset.
+
+## Grafana API Monitoring
+
+Open [CHA-BAGAN API Monitoring](http://127.0.0.1:3001/d/cha-bagan-api/cha-bagan-api-monitoring). Docker Compose provisions the dashboard and its Prometheus data source. Grafana is bound to localhost with a read-only viewer, using host port `3001` so the Docker default `3000` is available for other apps.
+
+On a fresh HA setup, start the two stacks under the same Compose project so Prometheus can scrape each API on the private network.
+
+```powershell
+uv run --locked cha-bagan seed
+npm.cmd run build --prefix web
+docker compose -f infra/docker-compose.ha.yml -f infra/docker-compose.observability.yml up -d --build
+```
+
+If the HA and observability stacks are already running as separate Compose projects, start Grafana in the existing observability project and connect that Prometheus container to the HA project's backend network. Substitute the project names used on your machine. Repeat the network attachment after recreating Prometheus.
+
+```powershell
+docker compose -p infra -f infra/docker-compose.observability.yml up -d --no-deps prometheus grafana
+$prometheus = docker compose -p infra -f infra/docker-compose.observability.yml ps -q prometheus
+docker network connect cha-bagan-sse-demo_backend $prometheus
+```
+
+For a standalone API on port `8765`, the API must be reachable from Docker at `host.docker.internal:8765`. Select **Standalone** in Grafana. Choose an instance or leave **All** selected to aggregate the traffic panels across both replicas.
+
+**What the dashboard shows** · Prometheus scrape health per replica, request rate by endpoint, 5xx rate, p95 time to response headers, and p99 pipeline stage duration. Health probes, Prometheus scrapes and static assets are excluded from API request counts. Route templates group incident paths without exposing incident IDs as metric labels. The 5xx panels cover responses from FastAPI. HAProxy keeps its public `/metrics` block in place.
+
+## GitHub and Argo CD Change Evidence
+
+`POST /webhooks/github` accepts signed GitHub push and merged-PR metadata. The GitHub Actions workflow runs `scripts/sync_git_changes.py` to extract exact before/after YAML field values from Git and POST them to `/changes`. Configure `CHA_BAGAN_API_URL` and the API token in repository secrets to enable that delivery. `POST /webhooks/argocd` accepts authenticated Argo CD Notifications and associates the rollout timestamp with the Git revision even when the exact YAML diff arrives later. The Argo CD ConfigMap shows how to subscribe Applications to sync notifications.
+
+To inspect what the diff sender produces locally, run `uv run --locked python scripts/sync_git_changes.py --base HEAD~1 --head HEAD --dry-run`. GitHub, workflow, and Argo CD credentials are documented in `.env.example`.
+
 ## Configuring Real AI Models (`Reasoning` Port)
 
 Adapter wiring lives strictly in the composition root (`config/adapters.yaml` + local ignored `.env`). Copy `.env.example` to `.env` (gitignored — never commit real keys):

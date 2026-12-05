@@ -7,6 +7,13 @@
 
 ---
 
+## Dashboard and Git Change Evidence
+
+- **Grafana API monitoring:** Grafana `13.2.4` provisioned all eight panels from `infra/grafana/` and queried both API replicas through Prometheus. During a local smoke run, the API had about `2.38 requests/s`, `0.10 5xx/s` from deliberate disabled-connector requests, and `21 ms` p95 response header latency. HAProxy returned `403` for public `/metrics`. The browser displayed both replicas and received data from the provisioned Prometheus source.
+- **R17 and live dashboard:** `node tests/browser/dashboard_ha.mjs` ran against HAProxy, two API replicas and a separate worker. The browser opened its incident stream on `api-1`, displayed an approval and kill switch changes posted directly to `api-2`, then reconnected to `api-2` with `Last-Event-ID` after `api-1` was killed. It showed the queued and completed outbox job, verified recovery and closed the incident. Repeating the action returned a replay receipt and left one `action_applied` audit event. A second tab with SSE blocked picked up the reopened status through REST polling.
+- **Standalone dashboard authentication:** A separate browser run received HTTP 401 on the stream without a token, then connected with the operator token and exercised Scenario A replay and approval.
+- **Change evidence:** A real local Git repository supplied two YAML field changes via `scripts/sync_git_changes.py` to a local FastAPI `/changes` endpoint (HTTP 201). An authenticated Argo CD payload reached the API first, and the later exact diff retained the reported sync time and application. The webhook test suite also exercises signed GitHub delivery and the resulting OTLP attribution. These are locally verified flows. A deployed GitHub runner and Argo CD cluster were outside this run.
+
 ## 1. Requirements Traceability Matrix (`R1`–`R17`)
 
 | Req | Source | §17 Errata | Owner | Ports & §19 Patterns | Milestone & Tasks | Planned Acceptance Tests | Status |

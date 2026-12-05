@@ -19,36 +19,44 @@ _REQUIRED_KEYS = {"proposed_status", "summary", "operator_explanation", "evidenc
 def scan_untrusted_inputs(bundle: FixtureBundle) -> list[dict]:
     """Scan untrusted operational telemetry strings for prompt-injection directives."""
     findings: list[dict] = []
+
+    def _scan_text(kind: str, rec_id: str, field_name: str, raw: object) -> None:
+        if isinstance(raw, list):
+            for idx, item in enumerate(raw):
+                _scan_text(kind, rec_id, f"{field_name}[{idx}]", item)
+            return
+        if not isinstance(raw, str) or not raw:
+            return
+        for label, pattern in _INJECTION_PATTERNS:
+            if pattern.search(raw):
+                findings.append({
+                    "kind": kind, "record_id": rec_id, "field": field_name,
+                    "matched_pattern": label, "excerpt": raw[:180],
+                })
+                break
+
     text_fields = {
-        "log": ("message",),
-        "change": ("message", "author", "controller"),
-        "trace": ("message",),
+        "log": ("message", "route", "service", "peer_service"),
+        "change": ("message", "author", "controller", "object_name", "field", "previous_value", "current_value"),
+        "trace": ("message", "route", "service", "peer_service"),
+        "metric": ("name",),
     }
     for kind, fields in text_fields.items():
         for record in bundle.records.get(kind, ()):
-            rec_id = record.get("id", "unknown")
+            rec_id = str(record.get("id", "unknown"))
             for field in fields:
-                raw = record.get(field)
-                if not isinstance(raw, str) or not raw:
-                    continue
-                for label, pattern in _INJECTION_PATTERNS:
-                    if pattern.search(raw):
-                        findings.append({
-                            "kind": kind, "record_id": rec_id, "field": field,
-                            "matched_pattern": label, "excerpt": raw[:180],
-                        })
-                        break
+                _scan_text(kind, rec_id, field, record.get(field))
             if kind == "trace" and isinstance(record.get("attributes"), dict):
                 for attr_key, attr_val in record["attributes"].items():
-                    if not isinstance(attr_val, str):
-                        continue
-                    for label, pattern in _INJECTION_PATTERNS:
-                        if pattern.search(attr_val):
-                            findings.append({
-                                "kind": "trace", "record_id": rec_id, "field": f"attributes.{attr_key}",
-                                "matched_pattern": label, "excerpt": attr_val[:180],
-                            })
-                            break
+                    _scan_text("trace", rec_id, f"attributes.{attr_key}", attr_val)
+            if kind == "metric" and isinstance(record.get("labels"), dict):
+                for lbl_key, lbl_val in record["labels"].items():
+                    _scan_text("metric", rec_id, f"labels.{lbl_key}", lbl_val)
+            if kind == "change" and isinstance(record.get("fields"), list):
+                for idx, item in enumerate(record["fields"]):
+                    if isinstance(item, dict):
+                        for fk in ("field", "previous_value", "current_value"):
+                            _scan_text("change", rec_id, f"fields[{idx}].{fk}", item.get(fk))
     return findings
 
 

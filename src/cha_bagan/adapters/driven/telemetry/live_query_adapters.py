@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import math
 import re
@@ -243,20 +245,76 @@ def _parse_step_seconds(step: str | float) -> float:
     return val
 
 
-def _otlp_attr_value(raw_value: Any) -> Any:
+_MAX_OTLP_ATTR_DEPTH = 16
+
+
+def _otlp_attr_value(raw_value: Any, _depth: int = 0) -> Any:
+    if _depth > _MAX_OTLP_ATTR_DEPTH:
+        raise ValueError(f"OTLP attribute nesting depth exceeds maximum ({_MAX_OTLP_ATTR_DEPTH}).")
     if not isinstance(raw_value, dict):
         return raw_value
     for key in ("stringValue", "boolValue", "doubleValue"):
         if key in raw_value:
-            return raw_value[key]
+            val = raw_value[key]
+            if isinstance(val, float) and not math.isfinite(val):
+                raise ValueError("OTLP attribute contains non-finite float.")
+            return val
     if "intValue" in raw_value:
         try:
             return int(raw_value["intValue"])
         except (TypeError, ValueError):
             return raw_value["intValue"]
     if "arrayValue" in raw_value and isinstance(raw_value["arrayValue"], dict):
-        return [_otlp_attr_value(v) for v in raw_value["arrayValue"].get("values", [])]
+        return [_otlp_attr_value(v, _depth + 1) for v in raw_value["arrayValue"].get("values", [])]
+    if "kvlistValue" in raw_value and isinstance(raw_value["kvlistValue"], dict):
+        return {
+            str(item["key"]): _otlp_attr_value(item.get("value"), _depth + 1)
+            for item in raw_value["kvlistValue"].get("values", [])
+            if isinstance(item, dict) and isinstance(item.get("key"), str)
+        }
     return raw_value
+
+
+def parse_otlp_attr_value(raw_value: Any) -> Any:
+    return _otlp_attr_value(raw_value, 0)
+
+
+def otlp_attributes_to_dict(attrs: Any) -> dict[str, Any]:
+    return _otlp_attributes_to_dict(attrs)
+
+
+def normalize_span_kind(raw_kind: Any) -> str:
+    return _normalize_span_kind(raw_kind)
+
+
+def normalize_status_code(raw_status: Any) -> str:
+    return _normalize_status_code(raw_status)
+
+
+def parse_log_line(line: str) -> dict[str, Any]:
+    return _parse_log_line(line)
+
+
+_HEX_ID_RE = re.compile(r"^[0-9a-fA-F]+$")
+
+
+def normalize_otel_id(raw: Any, expected_bytes: int) -> str:
+    """Normalize hex or Protobuf-JSON Base64 OTel trace/span IDs to lowercase hex."""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    if len(text) == expected_bytes * 2 and _HEX_ID_RE.fullmatch(text):
+        return text.lower()
+    # Protobuf JSON encoding for 16-byte traceId is 24 Base64 chars; 8-byte spanId is 12 Base64 chars.
+    expected_b64_len = ((expected_bytes + 2) // 3) * 4
+    if len(text) == expected_b64_len:
+        try:
+            decoded = base64.b64decode(text, validate=True)
+            if len(decoded) == expected_bytes:
+                return decoded.hex()
+        except (binascii.Error, ValueError):
+            pass
+    return text
 
 
 def _otlp_attributes_to_dict(attrs: Any) -> dict[str, Any]:
@@ -789,10 +847,10 @@ class TempoTracesAdapter(_BaseHttpTelemetryAdapter):
     ) -> dict[str, Any]:
         span_attrs = normalize_semconv_labels(_otlp_attributes_to_dict(raw_span.get("attributes")))
         merged_attrs = {**resource_attrs, **span_attrs}
-        span_trace_id = str(raw_span.get("traceId") or raw_span.get("trace_id") or "")
-        span_id = str(raw_span.get("spanId") or raw_span.get("span_id") or "")
+        span_trace_id = normalize_otel_id(raw_span.get("traceId") or raw_span.get("trace_id") or "", 16)
+        span_id = normalize_otel_id(raw_span.get("spanId") or raw_span.get("span_id") or "", 8)
         raw_parent = raw_span.get("parentSpanId") or raw_span.get("parent_span_id") or ""
-        parent_span_id = str(raw_parent) if raw_parent else None
+        parent_span_id = normalize_otel_id(raw_parent, 8) if raw_parent else None
         service = span_attrs.get("service") or resource_service or raw_span.get("service")
         kind = _normalize_span_kind(raw_span.get("kind"))
         status_code = _normalize_status_code(raw_span.get("status") or raw_span.get("status_code"))
@@ -828,6 +886,8 @@ class TempoTracesAdapter(_BaseHttpTelemetryAdapter):
             "http_status": merged_attrs.get("http_status"),
             "name": str(raw_span.get("name") or ""),
             "kind": kind,
+            "start_ns": int(start_ns) if start_ns is not None else None,
+            "end_ns": int(end_ns) if end_ns is not None else None,
             "duration_ms": duration_ms,
             "status_code": status_code,
             "attributes": merged_attrs,

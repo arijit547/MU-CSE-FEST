@@ -2,11 +2,12 @@ import math
 import re
 import time
 from collections.abc import Callable
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 
 from cha_bagan.application.outbox_worker import OutboxWorker
 from cha_bagan.application.pipeline import classify_severity, collect_incident
+from cha_bagan.domain.models import FixtureBundle
 from cha_bagan.domain.ports import (
     AuditStore,
     Clock,
@@ -16,6 +17,7 @@ from cha_bagan.domain.ports import (
     OutboxPort,
     Reasoning,
     Remediation,
+    TelemetryIngestPort,
 )
 from cha_bagan.domain.services.advanced_slo import (
     detect_scrape_gap,
@@ -53,7 +55,9 @@ class IncidentService:
                  clock_for: Callable[[datetime], Clock], config: dict, reasoning: Reasoning | None = None,
                  fault_reasoning: Reasoning | None = None, monitor: PlatformTelemetryMonitor | None = None,
                  outbox: OutboxPort | None = None, dispatch_mode: str = "sync",
-                 live_telemetry: LiveTelemetryPort | None = None, notifier: Notification | None = None):
+                 live_telemetry: LiveTelemetryPort | None = None,
+                 telemetry_ingest: TelemetryIngestPort | None = None,
+                 notifier: Notification | None = None):
         self.fixtures, self.store, self.cluster = fixtures, store, cluster
         self.clock_for = clock_for
         self.config = config
@@ -63,6 +67,7 @@ class IncidentService:
         self.outbox = outbox
         self.dispatch_mode = dispatch_mode
         self.live_telemetry = live_telemetry
+        self.telemetry_ingest = telemetry_ingest
         self.notifier = notifier
         self.monitor.record_heartbeat(time.time())
 
@@ -104,11 +109,23 @@ class IncidentService:
         q_stats = self.outbox.queue_stats(now=now) if self.outbox is not None else None
         return self.monitor.render_prometheus_metrics(now, queue_stats=q_stats)
 
-    def query_live_telemetry(self, service: str, start: float, end: float, incident_id: str | None = None) -> dict:
+    def query_live_telemetry(
+        self,
+        service: str,
+        start: float,
+        end: float,
+        incident_id: str | None = None,
+        *,
+        include_all_spans: bool = False,
+    ) -> dict:
         if not isinstance(service, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", service):
             raise CommandError("INVALID_SERVICE_NAME", "service must match ^[A-Za-z0-9._-]{1,64}$.", 422)
-        if not (math.isfinite(start) and math.isfinite(end) and end > start):
-            raise CommandError("INVALID_TIME_WINDOW", "start and end must be finite with end > start.", 422)
+        if (
+            isinstance(start, bool)
+            or isinstance(end, bool)
+            or not (math.isfinite(start) and math.isfinite(end) and 0.0 <= start < end <= 4_102_444_800.0)
+        ):
+            raise CommandError("INVALID_TIME_WINDOW", "start and end must be valid UTC epochs with end > start.", 422)
         if incident_id is not None:
             if not isinstance(incident_id, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", incident_id):
                 raise CommandError("INVALID_INCIDENT_ID", "incident_id must match ^[A-Za-z0-9._-]{1,64}$.", 422)
@@ -121,14 +138,30 @@ class IncidentService:
                 "gap_codes": ["LIVE_TELEMETRY_NOT_CONFIGURED"],
                 "message": "Set CHA_BAGAN_TELEMETRY_MODE=live to query Prometheus, Loki, and Tempo.",
             }
+        metric_re = (
+            "http_requests_total|http_requests_errors_total|"
+            "upstream_cx_overflow(_total)?|upstream_rq_pending_overflow(_total)?|up"
+        )
+        promql = (
+            f'{{__name__=~"{metric_re}",service_name="{service}"}} '
+            f'or {{__name__=~"{metric_re}",service="{service}"}}'
+            if include_all_spans
+            else f'rate(http_requests_errors_total{{service="{service}"}}[5m])'
+        )
+        traceql = (
+            f'{{resource.service.name="{service}"}}'
+            if include_all_spans
+            else f'{{resource.service.name="{service}" && status=error}}'
+        )
+        step = "15s" if include_all_spans and (end - start) <= 600 else "60s"
         return self.live_telemetry.correlate(
-            promql=f'rate(http_requests_errors_total{{service="{service}"}}[5m])',
+            promql=promql,
             exemplar_promql=f'http_request_duration_seconds_bucket{{service="{service}"}}',
-            logql=f'{{service="{service}"}}',
-            traceql=f'{{resource.service.name="{service}" && status=error}}',
+            logql=f'{{service_name="{service}"}}',
+            traceql=traceql,
             start=start,
             end=end,
-            step="60s",
+            step=step,
             incident_id=incident_id,
         )
 
@@ -148,18 +181,25 @@ class IncidentService:
             "internal_only_services": list(slo.get("internal_only_services", ())),
         }
 
-    def run_scenario(self, dataset_id: str) -> dict:
+    def _slo_config_for_service(self, service: str) -> dict:
+        base = dict(self.config["slo"])
+        edge_services = list(base.get("edge_services") or ())
+        internal_only = set(base.get("internal_only_services") or ())
+        if service not in edge_services and service not in internal_only:
+            edge_services.append(service)
+        return {**base, "service": service, "edge_services": edge_services}
+
+    def _execute_bundle_pipeline(
+        self,
+        bundle: FixtureBundle,
+        *,
+        slo_config: dict | None = None,
+        persist_snapshot: bool = False,
+        span_tag: str = "scenario",
+    ) -> dict:
         started = time.perf_counter()
-        if not any(item["id"] == dataset_id for item in self.fixtures.list_scenarios(include_variants=True)):
-            self.monitor.record_stage_span(
-                "collect", (time.perf_counter() - started) * 1000, False,
-                {"dataset_id": dataset_id}, timestamp_epoch=time.time(),
-            )
-            raise NotFoundError(dataset_id)
+        dataset_id = str(bundle.provenance.get("dataset_id") or span_tag)
         try:
-            bundle = self.fixtures.load(dataset_id)
-            if bundle.provenance["source_profile"] != "synthetic":
-                raise CommandError("SOURCE_UNSUPPORTED", "This replay accepts the synthetic source profile.")
             corrections = self.store.list_corrections()
             control = self.get_control_state()
             active_reasoning = (
@@ -167,12 +207,15 @@ class IncidentService:
                 if bundle.provenance.get("reasoning_adapter") == "fault" and self.fault_reasoning is not None
                 else self.reasoning
             )
+            effective_slo = slo_config or self.config["slo"]
             incident, events = collect_incident(
-                bundle, self.config["slo"], self.config["policies"],
+                bundle, effective_slo, self.config["policies"],
                 self.clock_for(bundle.end), reasoning=active_reasoning, corrections=corrections,
                 autonomy_level=control["configured_autonomy"], kill_switch_active=control["kill_switch_active"],
                 remediation_mode=self.remediation_mode(),
             )
+            if persist_snapshot and self.telemetry_ingest is not None:
+                incident["_live_bundle_snapshot"] = self.telemetry_ingest.serialize_snapshot(bundle)
             stored = self.store.create(incident, events)
         except Exception:
             self.monitor.record_stage_span(
@@ -193,6 +236,166 @@ class IncidentService:
                 "reasoning", elapsed_ms, ok=not degraded, degraded=degraded, timestamp_epoch=now,
             )
         return _public(stored)
+
+    def run_scenario(self, dataset_id: str) -> dict:
+        started = time.perf_counter()
+        if not any(item["id"] == dataset_id for item in self.fixtures.list_scenarios(include_variants=True)):
+            self.monitor.record_stage_span(
+                "collect", (time.perf_counter() - started) * 1000, False,
+                {"dataset_id": dataset_id}, timestamp_epoch=time.time(),
+            )
+            raise NotFoundError(dataset_id)
+        bundle = self.fixtures.load(dataset_id)
+        if bundle.provenance["source_profile"] != "synthetic":
+            raise CommandError("SOURCE_UNSUPPORTED", "This replay accepts the synthetic source profile.")
+        return self._execute_bundle_pipeline(bundle, span_tag=dataset_id)
+
+    def _normalize_utc_timestamp(self, raw: object, field_name: str, fallback: str) -> str:
+        if raw is None or raw == "":
+            return fallback
+        if not isinstance(raw, str):
+            raise CommandError("INVALID_CHANGE_EVENT", f"{field_name} must be an ISO-8601 timestamp with timezone.", 422)
+        try:
+            parsed = datetime.fromisoformat(raw.strip())
+        except ValueError as exc:
+            raise CommandError("INVALID_CHANGE_EVENT", f"{field_name} is not a valid ISO-8601 timestamp.", 422) from exc
+        if parsed.tzinfo is None:
+            raise CommandError("INVALID_CHANGE_EVENT", f"{field_name} must include a timezone offset.", 422)
+        return parsed.astimezone(UTC).isoformat()
+
+    def record_change_event(self, payload: dict) -> dict:
+        if not isinstance(payload, dict):
+            raise CommandError("INVALID_CHANGE_EVENT", "Change event must be a JSON object.", 422)
+        if not payload.get("object_name") or not payload.get("object_kind"):
+            raise CommandError("INVALID_CHANGE_EVENT", "object_kind and object_name are required.", 422)
+        now_iso = datetime.now(tz=UTC).isoformat()
+        committed = self._normalize_utc_timestamp(payload.get("committed_at"), "committed_at", now_iso)
+        merged = self._normalize_utc_timestamp(payload.get("merged_at"), "merged_at", committed)
+        synced = self._normalize_utc_timestamp(payload.get("synced_at"), "synced_at", merged)
+        normalized = {
+            **payload,
+            "committed_at": committed,
+            "merged_at": merged,
+            "synced_at": synced,
+        }
+        return self.store.save_change_event(normalized)
+
+    def record_gitops_sync(
+        self,
+        commit_sha: str,
+        synced_at: str,
+        *,
+        argocd_app: str | None = None,
+        sync_status: str | None = None,
+        fallback_events: list[dict] | None = None,
+    ) -> dict:
+        if not isinstance(commit_sha, str) or not re.fullmatch(r"[A-Za-z0-9._-]{7,64}", commit_sha.strip()):
+            raise CommandError("INVALID_CHANGE_EVENT", "commit_sha must be 7-64 valid characters.", 422)
+        sha = commit_sha.strip().lower()
+        now_iso = datetime.now(tz=UTC).isoformat()
+        normalized_synced = self._normalize_utc_timestamp(synced_at, "synced_at", now_iso)
+        updated = self.store.mark_change_synced(
+            sha,
+            normalized_synced,
+            argocd_app=argocd_app,
+            sync_status=sync_status,
+        )
+        if updated:
+            return {
+                "matched_commit": True,
+                "updated_count": len(updated),
+                "created_count": 0,
+                "events": updated,
+            }
+        created: list[dict] = []
+        for raw in (fallback_events or [])[:100]:
+            if not isinstance(raw, dict):
+                continue
+            item = {
+                **raw,
+                "commit_sha": sha,
+                "source": "gitops",
+                "gitops_synced": True,
+                "synced_at": normalized_synced,
+                **({"argocd_app": argocd_app} if argocd_app else {}),
+                **({"sync_status": sync_status} if sync_status else {}),
+            }
+            created.append(self.record_change_event(item))
+        return {
+            "matched_commit": False,
+            "updated_count": 0,
+            "created_count": len(created),
+            "events": created,
+        }
+
+    def run_live_incident(self, service: str, start: float, end: float, *, title: str | None = None) -> dict:
+        if not isinstance(service, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", service):
+            raise CommandError("INVALID_SERVICE_NAME", "service must match ^[A-Za-z0-9._-]{1,64}$.", 422)
+        if (
+            isinstance(start, bool)
+            or isinstance(end, bool)
+            or not (
+                math.isfinite(start)
+                and math.isfinite(end)
+                and 0.0 <= start < end <= 4_102_444_800.0
+                and (end - start) <= 86400
+            )
+        ):
+            raise CommandError("INVALID_TIME_WINDOW", "start and end must be valid UTC epochs with 0 < end - start <= 86400.", 422)
+        if self.live_telemetry is None:
+            raise CommandError(
+                "LIVE_TELEMETRY_NOT_CONFIGURED",
+                "Set CHA_BAGAN_TELEMETRY_MODE=live to ingest incidents from Prometheus, Loki, and Tempo.",
+                503,
+            )
+        if self.telemetry_ingest is None:
+            raise CommandError("INGEST_ADAPTER_MISSING", "TelemetryIngestPort is not configured.", 503)
+        correlated = self.query_live_telemetry(service, start, end, include_all_spans=True)
+        lookback_start = datetime.fromtimestamp(max(0.0, start - 1800.0), tz=UTC).isoformat()
+        window_end_iso = datetime.fromtimestamp(end, tz=UTC).isoformat()
+        changes = self.store.list_change_events(lookback_start, window_end_iso)
+        try:
+            bundle = self.telemetry_ingest.build_from_correlated(service, start, end, correlated, changes=changes, title=title)
+        except (TypeError, ValueError, OverflowError, OSError) as exc:
+            raise CommandError("INVALID_TELEMETRY_DATA", str(exc), 422) from exc
+        return self._execute_bundle_pipeline(
+            bundle, slo_config=self._slo_config_for_service(service), persist_snapshot=True, span_tag=f"live:{service}",
+        )
+
+    def ingest_otlp_incident(
+        self,
+        payload: dict,
+        *,
+        service: str | None = None,
+        title: str | None = None,
+        changes: list[dict] | None = None,
+    ) -> dict:
+        if service is not None and (not isinstance(service, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", service)):
+            raise CommandError("INVALID_SERVICE_NAME", "service must match ^[A-Za-z0-9._-]{1,64}$.", 422)
+        if self.telemetry_ingest is None:
+            raise CommandError("INGEST_ADAPTER_MISSING", "TelemetryIngestPort is not configured.", 503)
+        # Validate OTLP payload first so failed ingests never leave orphan change events in SQLite.
+        try:
+            bundle = self.telemetry_ingest.build_from_otlp(payload, changes=None, service=service, title=title)
+        except (TypeError, ValueError, OverflowError, OSError) as exc:
+            raise CommandError("INVALID_OTLP_PAYLOAD", str(exc), 422) from exc
+        attached_changes: list[dict] = []
+        if changes:
+            for ch in changes[:100]:
+                if isinstance(ch, dict):
+                    attached_changes.append(self.record_change_event(ch))
+        else:
+            lookback_start = (bundle.start - timedelta(minutes=30)).isoformat()
+            attached_changes = self.store.list_change_events(lookback_start, bundle.end.isoformat())
+        if attached_changes:
+            bundle = self.telemetry_ingest.attach_changes(bundle, attached_changes)
+        target_service = str(bundle.provenance.get("service") or service or self.config["slo"]["service"])
+        return self._execute_bundle_pipeline(
+            bundle,
+            slo_config=self._slo_config_for_service(target_service),
+            persist_snapshot=True,
+            span_tag=f"otlp:{target_service}",
+        )
 
     def get_incident(self, incident_id: str) -> dict:
         return _public(self.store.get(incident_id))
@@ -217,9 +420,15 @@ class IncidentService:
     def recompute_slo(self, incident_id: str, objective: float) -> dict:
         incident = self.store.get(incident_id)
         stored = incident["provenance"]
-        bundle = self.fixtures.load(stored["dataset_id"])
-        if bundle.provenance["sha256"] != stored["sha256"]:
-            raise CommandError("FIXTURE_CHANGED", "Restore the original fixture to recompute this replay.")
+        if stored.get("source_profile") in ("live_otel", "otlp_direct"):
+            snapshot = incident.get("_live_bundle_snapshot")
+            if snapshot is None or self.telemetry_ingest is None:
+                raise CommandError("LIVE_SNAPSHOT_UNAVAILABLE", "Original live telemetry snapshot is unavailable.", 409)
+            bundle = self.telemetry_ingest.deserialize_snapshot(snapshot)
+        else:
+            bundle = self.fixtures.load(stored["dataset_id"])
+            if bundle.provenance["sha256"] != stored["sha256"]:
+                raise CommandError("FIXTURE_CHANGED", "Restore the original fixture to recompute this replay.")
         base_slo = incident.get("_slo_config") or self.config["slo"]
         recompute_cfg = {**base_slo, "objective": objective}
         result = evaluate(bundle, recompute_cfg)
@@ -691,6 +900,7 @@ class IncidentService:
                 **({"file": incident["attributed_cause"]["file"]}
                    if incident["attributed_cause"].get("file") and "file" not in plan else {}),
             }
+            record(incident, events, "remediation_started", actor, outbox_job_id=job_id)
             try:
                 incident["_target"] = self.cluster.apply(target_payload, plan_payload)
             except CommandError as error:
@@ -742,24 +952,63 @@ class IncidentService:
 
         return self.store.mutate(incident_id, apply_mutation)
 
-    def verify(self, incident_id: str, actor: str) -> dict:
+    def verify(self, incident_id: str, actor: str, *, recovery_otlp: dict | None = None) -> dict:
         current = self.store.get(incident_id)
         if current["recovery"] is not None:
             return _public(current)
         if current["status"] != "VERIFYING":
             raise CommandError("INVALID_STATE_TRANSITION", "An applied simulated action must be awaiting verification.")
-        dataset = (
-            self.config["fixtures"].get("recovery_dataset_override")
-            or self.fixtures.recovery_for(current["provenance"]["dataset_id"])
-            or self.config["fixtures"]["recovery_dataset"]
-        )
-        try:
-            bundle = self.fixtures.load(dataset)
-            result = evaluate(bundle, current["_slo_config"])
-            result["sli"]["latency"] = evaluate_latency_sli(bundle, current["_slo_config"])
-            result["sli"]["merchant"] = evaluate_merchant_sli(bundle, current["_slo_config"])
-        except (NotFoundError, KeyError, OSError, ValueError) as error:
-            raise CommandError("RECOVERY_DATA_UNAVAILABLE", "The configured recovery sample is unavailable.", 503) from error
+        source_profile = current["provenance"].get("source_profile")
+        if source_profile in ("live_otel", "otlp_direct"):
+            if self.telemetry_ingest is None:
+                raise CommandError("INGEST_ADAPTER_MISSING", "TelemetryIngestPort is not configured.", 503)
+            target_service = str(current["provenance"].get("service") or current["_slo_config"]["service"])
+            try:
+                if recovery_otlp is not None:
+                    try:
+                        bundle = self.telemetry_ingest.build_from_otlp(
+                            recovery_otlp, service=target_service, title=f"OTLP Recovery · {target_service}",
+                        )
+                    except (TypeError, ValueError, OverflowError, AttributeError) as exc:
+                        raise CommandError("INVALID_OTLP_PAYLOAD", str(exc), 422) from exc
+                elif source_profile == "live_otel" and self.live_telemetry is not None:
+                    now_ts = time.time()
+                    action_epoch = datetime.fromisoformat(current["updated_at"]).astimezone(UTC).timestamp()
+                    win_sec = int(current["_slo_config"].get("display_window", {}).get("seconds", 300))
+                    query_start = max(action_epoch, now_ts - win_sec)
+                    query_end = max(now_ts, query_start + 1.0)
+                    correlated = self.query_live_telemetry(
+                        target_service, query_start, query_end, incident_id=incident_id, include_all_spans=True,
+                    )
+                    bundle = self.telemetry_ingest.build_from_correlated(
+                        target_service, query_start, query_end, correlated, title=f"Live Recovery · {target_service}",
+                    )
+                else:
+                    raise CommandError(
+                        "RECOVERY_DATA_UNAVAILABLE",
+                        "Supply recovery_otlp payload or enable CHA_BAGAN_TELEMETRY_MODE=live to verify live recovery.",
+                        503,
+                    )
+                result = evaluate(bundle, current["_slo_config"])
+                result["sli"]["latency"] = evaluate_latency_sli(bundle, current["_slo_config"])
+                result["sli"]["merchant"] = evaluate_merchant_sli(bundle, current["_slo_config"])
+            except CommandError:
+                raise
+            except (KeyError, OSError, ValueError, TypeError, AttributeError, OverflowError) as error:
+                raise CommandError("RECOVERY_DATA_UNAVAILABLE", "Live recovery telemetry could not be evaluated.", 503) from error
+        else:
+            dataset = (
+                self.config["fixtures"].get("recovery_dataset_override")
+                or self.fixtures.recovery_for(current["provenance"]["dataset_id"])
+                or self.config["fixtures"]["recovery_dataset"]
+            )
+            try:
+                bundle = self.fixtures.load(dataset)
+                result = evaluate(bundle, current["_slo_config"])
+                result["sli"]["latency"] = evaluate_latency_sli(bundle, current["_slo_config"])
+                result["sli"]["merchant"] = evaluate_merchant_sli(bundle, current["_slo_config"])
+            except (NotFoundError, KeyError, OSError, ValueError) as error:
+                raise CommandError("RECOVERY_DATA_UNAVAILABLE", "The configured recovery sample is unavailable.", 503) from error
 
         def apply(incident: dict, events: list[dict]) -> dict:
             if incident["recovery"] is not None:
@@ -767,6 +1016,7 @@ class IncidentService:
             if incident["status"] != "VERIFYING":
                 raise CommandError("INVALID_STATE_TRANSITION", "An applied simulated action must be awaiting verification.")
 
+            record(incident, events, "verification_started", actor)
             action_at = datetime.fromisoformat(incident["updated_at"])
             sli = result["sli"]
             hold_seconds = int(self.config["policies"].get("verification_hold_seconds", 60))
