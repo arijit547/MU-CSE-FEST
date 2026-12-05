@@ -587,8 +587,8 @@ def test_api_live_otel_endpoints_auth_size_limit_and_full_flow(tmp_path, monkeyp
 
     headers = {"Authorization": "Bearer secret-token-xyz"}
 
-    # 2. Oversized OTLP payload (> 2 MiB) returns 413
-    giant = b'{"otlp":{"padding":"' + (b"x" * (2 * 1024 * 1024 + 64)) + b'"}}'
+    # 2. Oversized OTLP payload (> 8 MiB) returns 413
+    giant = b'{"otlp":{"padding":"' + (b"x" * (8 * 1024 * 1024 + 64)) + b'"}}'
     too_big = client.post(
         "/incidents/ingest/otlp",
         content=giant,
@@ -762,8 +762,8 @@ def test_ecc_security_and_hardening_regression_guards(tmp_path):
         f"/incidents/{inc_id}/actions",
         json={"target": inc["plan"]["target"], "revision": inc["plan"]["revision"], "idempotency_key": f"k-{inc_id}"},
     )
-    # Oversized /verification (> 2 MiB) returns 413
-    big_ver = b'{"actor":"arijit","recovery_otlp":{"pad":"' + (b"a" * (2 * 1024 * 1024 + 64)) + b'"}}'
+    # Oversized /verification (> 8 MiB) returns 413
+    big_ver = b'{"actor":"arijit","recovery_otlp":{"pad":"' + (b"a" * (8 * 1024 * 1024 + 64)) + b'"}}'
     assert client.post(
         f"/incidents/{inc_id}/verification",
         content=big_ver,
@@ -889,3 +889,53 @@ def test_real_stack_tempo_base64_and_openmetrics_total_normalization():
     metric_names = {m["name"] for m in bundle.records["metric"]}
     assert "upstream_cx_overflow" in metric_names
     assert "upstream_rq_pending_overflow" in metric_names
+
+
+def test_compact_dataset_json_upload_and_unknown_json_rejection(tmp_path, monkeypatch):
+    """Uploading real CHA-BAGAN .compact.json datasets produces exact SLI & attribution; unrelated JSON returns 422."""
+    import json
+    from pathlib import Path
+
+    import pytest
+    from fastapi.testclient import TestClient
+
+    from cha_bagan.composition.container import build_app
+
+    monkeypatch.setenv("CHA_BAGAN_LLM_PROVIDER", "rules")
+    monkeypatch.setenv("CHA_BAGAN_REASONING_ADAPTER", "rules")
+    monkeypatch.delenv("CHA_BAGAN_API_TOKEN", raising=False)
+
+    client = TestClient(build_app(db_path=tmp_path / "compact_upload.sqlite"))
+
+    # 1. Unrelated JSON without OTLP or compact keys returns 422 (never silently opens empty 0-request incident)
+    bad = client.post("/incidents/ingest/otlp", json={"service": "payments-api", "otlp": {"foo": "bar"}})
+    assert bad.status_code == 422
+
+    # 2. Uploading real 2.39 MB Scenario A compact JSON gives exact 30,000 / 4,260 (14.2%) and ATTRIBUTED DestinationRule
+    repo_root = Path(__file__).resolve().parents[1]
+    scen_a = json.loads((repo_root / "fixtures" / "scenario-A-connection-pool-collapsed.compact.json").read_text(encoding="utf-8"))
+    resp_a = client.post(
+        "/incidents/ingest/otlp",
+        json={"service": "payments-api", "title": "Uploaded Scenario A", "otlp": scen_a},
+    )
+    assert resp_a.status_code == 201
+    inc_a = resp_a.json()
+    assert inc_a["sli"]["edge"]["count"] == 30000
+    assert inc_a["sli"]["edge"]["errors"] == 4260
+    assert inc_a["sli"]["edge"]["error_rate"] == pytest.approx(0.142)
+    assert inc_a["attributed_cause"]["status"] == "ATTRIBUTED"
+    assert inc_a["attributed_cause"]["object_kind"] == "DestinationRule"
+    assert inc_a["attributed_cause"]["object_name"] == "ledger-service"
+    assert inc_a["status"] == "AWAITING_APPROVAL"
+
+    # 3. Uploading real 1.67 MB Scenario P blind-spot compact JSON preserves exact NEEDS_REVIEW + scrape gap
+    scen_p = json.loads((repo_root / "fixtures" / "advanced" / "scenario-P-blind-spot.compact.json").read_text(encoding="utf-8"))
+    resp_p = client.post(
+        "/incidents/ingest/otlp",
+        json={"service": "payments-api", "title": "Uploaded Scenario P", "otlp": scen_p},
+    )
+    assert resp_p.status_code == 201
+    inc_p = resp_p.json()
+    assert inc_p["attributed_cause"]["status"] == "NEEDS_REVIEW"
+    assert inc_p["status"] == "NEEDS_REVIEW"
+    assert inc_p["sli"]["edge"]["count"] > 0

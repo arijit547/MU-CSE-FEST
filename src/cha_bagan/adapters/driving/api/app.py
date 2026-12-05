@@ -28,7 +28,7 @@ from cha_bagan.domain.services.lifecycle import CommandError
 
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
 ServiceName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64, pattern=r"^[A-Za-z0-9._-]+$")]
-_MAX_OTLP_BODY_BYTES = 2 * 1024 * 1024
+_MAX_OTLP_BODY_BYTES = 8 * 1024 * 1024
 _MAX_CHANGE_BODY_BYTES = 256 * 1024
 _MAX_JSON_DEPTH = 32
 
